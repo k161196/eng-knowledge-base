@@ -323,6 +323,46 @@ HTTP `400`.
 
 **Live submission (market open, unchanged from today):** same request shape with `isAMO` omitted or `false`; response is the existing Symphony pass-through (`{ "payload": { "result": {...}, "instrumentType": "..." }, "code": "SUCCESS", "success": true }`, HTTP `200`) — not changed by this flow, included here only for contrast with the two new shapes above.
 
+**Market session API — the other API this flow changes (§16), e.g. 15:35 IST, same AMO_BATCH_GAP moment as the first example above:**
+```bash
+curl -X GET "https://stag-api.trackk.in/v1/market/session?exchange=NSE&segment=EQUITY&exchangeInstrumentID=2885" \
+  -H "Authorization: Bearer <jwt>"
+```
+```json
+{
+  "serverTime": "2026-12-15T15:35:00+05:30",
+  "timezone": "Asia/Kolkata",
+  "exchange": "NSE",
+  "segment": "EQUITY",
+  "today": { "...": "unchanged" },
+  "nextSession": { "...": "unchanged" },
+  "nextTradingDay": { "...": "unchanged" },
+  "orderWindow": { "...": "unchanged, CAS-only, as today" },
+  "amo": {
+    "isAcceptingAmoNow": false,
+    "state": "AMO_BATCH_GAP",
+    "batchGapWindow": { "startAt": "2026-12-15T15:30:00+05:30", "endAt": "2026-12-15T15:40:00+05:30" },
+    "amoWindow": { "startAt": "2026-12-15T15:40:00+05:30", "endAt": "2026-12-16T08:58:00+05:30" },
+    "nextTransitionAt": "2026-12-15T15:40:00+05:30",
+    "cas": {
+      "appliesToday": true,
+      "sessionStart": "2026-12-15T15:30:00+05:30",
+      "referencePriceEnd": "2026-12-15T15:31:00+05:30",
+      "marketOrderCutoff": "2026-12-15T15:36:00+05:30",
+      "limitOrderCutoff": "2026-12-15T15:37:50+05:30",
+      "postCloseStart": "2026-12-15T15:50:00+05:30"
+    },
+    "brokerMaintenance": {
+      "note": "Symphony EOD must finish before serverRestartAt; BOD runs after it. API is unavailable for the whole span — exact EOD-start and BOD-complete times are ops-only knowledge, not in code, so this is deliberately incomplete rather than guessed.",
+      "serverRestartAt": "2026-12-16T07:00:00+05:30",
+      "eodCompleteBy": "2026-12-16T07:00:00+05:30",
+      "bodCompleteBy": null
+    }
+  }
+}
+```
+HTTP `200` — this is the same additive `amo` field proposed in §16, shown here mid-request/response (as review item 3 asked for every changed API, not just order-placement) rather than just as a standalone contract example. Request shape is entirely unchanged from today; only the new `amo` block is added to the response, so an old client that doesn't read it sees no difference.
+
 ## 21. Database verification needed (review item 7)
 
 Review asked to check the `clientID`/`userID` combination against real data before trusting the mismatch-rejection decision (§2) is safe. §17 found the mobile app always sends them equal, which covers the known client — but historical DB rows could still reflect something else (an old app version, a direct API caller, a backfill). Per this project's standing boundary, I don't query production data myself; the following read-only, aggregate-only (no PII rows returned) query would confirm it, for a human to run:
