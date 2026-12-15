@@ -134,9 +134,11 @@ N/A for this flow — no concurrent state machine here (that's flows 2/3/9). Ses
 Two-step OTP flow, confirmed working this session on both environments:
 - Prod: `POST https://prod-api.trackk.in/kyc/v2/auth/verify_mobile_number` → `200` (confirmed live)
 - Staging: `POST https://stag-api.trackk.in/kyc/v2/auth/verify_mobile_number` → `200` (confirmed live; the direct backend host `stag-backendkyc.trackk.in` is not reachable this way — the gateway host is the right path, mirroring prod's `prod-api.trackk.in` pattern)
-- Second leg (`get_mobile_verification`, needs the OTP code) — not run yet; per this project's standing security boundary, the OTP itself is read from the DB by a human, not queried by the agent. Per review: the table is `tk_user_otp`, on `trackk_prod_db` (prod) / `trackk_stag_db` (staging).
+- Second leg (`get_mobile_verification`, needs the OTP code) — not run yet.
 
-Script (`scripts/get-test-token.ts --phone <n> --otp <code>`) wraps both legs, OTP still supplied by the human. Runner calls `POST /api/v1/order/order-entry` directly (corrected path — confirmed via `src/routes/orderRoutes.ts:19` + `src/routes/v1/index.ts:63`; no UAT exists — prod and staging are the only two real environments), Firoz's account, 1-share order, during an actual AMO_BATCH_GAP window, then cancels the resulting `QUEUED` row. Not run yet (TC18).
+**Design revised per review item 4**: earlier revisions of this doc had the script take an OTP typed in by a human, following this project's general stance of not extracting live credentials itself. Review's explicit instruction for *this test script specifically* is the opposite — "otp read form db no user provide it, its test so it should not failt for it" — i.e. a test-automation script that depends on a human watching for an SMS and pasting a code is exactly the kind of flaky-test-infra this review is pushing back on, and it's scoped to a known test account (Firoz), not a real user. Revised design: `scripts/get-test-token.ts --phone <n>` (no `--otp` argument) — it triggers `verify_mobile_number`, then reads the OTP itself from `tk_user_otp` (table confirmed by review) on `trackk_prod_db` (prod) / `trackk_stag_db` (staging) by phone number, most-recent row, and feeds it straight into `get_mobile_verification`. Not yet implemented (plan-only per current instruction to not write code); when built, it should use read-only DB credentials scoped to that one table if available, and the query should be `SELECT otp FROM tk_user_otp WHERE phone = ? ORDER BY created_at DESC LIMIT 1` or whatever the real schema calls these columns (unverified — schema not yet read).
+
+Runner calls `POST /api/v1/order/order-entry` directly (corrected path — confirmed via `src/routes/orderRoutes.ts:19` + `src/routes/v1/index.ts:63`; no UAT exists — prod and staging are the only two real environments), Firoz's account, 1-share order, during an actual AMO_BATCH_GAP window, then cancels the resulting `QUEUED` row. Not run yet (TC18).
 
 ## 13. Contract fuzzing against Symphony (live server only)
 
@@ -177,16 +179,32 @@ Response — existing fields unchanged, new additive field:
   "orderWindow": { "...": "unchanged, CAS-only, as today" },
   "amo": {
     "isAcceptingAmoNow": true,
-    "state": "AMO" ,
+    "state": "AMO",
     "batchGapWindow": { "startAt": "2026-12-15T15:30:00+05:30", "endAt": "2026-12-15T15:40:00+05:30" },
     "amoWindow": { "startAt": "2026-12-15T15:40:00+05:30", "endAt": "2026-12-16T08:58:00+05:30" },
-    "nextTransitionAt": "2026-12-16T08:58:00+05:30"
+    "nextTransitionAt": "2026-12-16T08:58:00+05:30",
+    "cas": {
+      "appliesToday": true,
+      "sessionStart": "2026-12-15T15:30:00+05:30",
+      "referencePriceEnd": "2026-12-15T15:31:00+05:30",
+      "marketOrderCutoff": "2026-12-15T15:36:00+05:30",
+      "limitOrderCutoff": "2026-12-15T15:37:50+05:30",
+      "postCloseStart": "2026-12-15T15:50:00+05:30"
+    },
+    "brokerMaintenance": {
+      "note": "Symphony EOD must finish before serverRestartAt; BOD runs after it. API is unavailable for the whole span — exact EOD-start and BOD-complete times are ops-only knowledge, not in code, so this is deliberately incomplete rather than guessed.",
+      "serverRestartAt": "2026-12-16T07:00:00+05:30",
+      "eodCompleteBy": "2026-12-16T07:00:00+05:30",
+      "bodCompleteBy": null
+    }
   }
 }
 ```
 - `state`: one of `"OPEN_MARKET" | "AMO_BATCH_GAP" | "AMO" | "PRE_OPEN_FREEZE"` — a dedicated enum for the AMO lens, not reusing `MarketStatusValue`, so it can't collide with or be confused for the existing `status` field's meaning.
 - `isAcceptingAmoNow`: convenience boolean — true for `AMO` (broker storing immediately), false for `AMO_BATCH_GAP` (would queue) and `PRE_OPEN_FREEZE`.
 - `batchGapWindow`/`amoWindow`: today's instances of the two windows, for the app to render "orders placed now will be sent to the exchange at 09:00" style copy.
+- `cas`: per review item 1, shown in full here even though it's CAS-day-specific (`appliesToday:false` and the rest omitted/null on a non-CAS day) — mirrors the existing `orderWindow` field's data (§16 above), surfaced again inside `amo` so a client only reading this block gets the complete picture without cross-referencing `orderWindow`.
+- `brokerMaintenance`: per review item 2 — exposes what's known (the 07:00 restart) and is explicit about what isn't (exact EOD-start/BOD-complete) rather than fabricating placeholder times. This block is informational for Flow 2's own scheduler logic/dashboards, not something the order-placement app necessarily needs to render to users.
 - On holiday/weekend, `state` is always `"AMO"` with `isAcceptingAmoNow:true` all day, matching the corrected TC11 behavior.
 
 **Still open**: this is a proposed contract for discussion, not yet implemented. Needs: (a) sign-off that the additive approach is acceptable instead of resolving the `UPCOMING` question, (b) whether `amo` should be entirely absent from the response when `ENABLE_AMO=false` (mirroring the order-placement feature flag) or always present with `isAcceptingAmoNow:false`.
@@ -226,7 +244,9 @@ Consolidating every timing this flow and its neighbors depend on, grounded in ac
 | **AMO batch-gap end / broker starts storing** | **15:40 in code — review states broker RMS config is 15:28; unreconciled, see §1** | `:73` (`AMO_START_TIME`) | all — confirmed genuinely global, not segment/product-varying (verified this round: no `AMO_START_TIME_FNO` or similar exists anywhere) |
 | Broker stops storing AMOs (pre-open freeze starts) | 08:58 | `:74` (`AMO_STOP_TIME`) | all |
 | Stored AMOs sent to exchange | 09:00 | comment, `:70-72` | all |
-| **Symphony EOD/BOD maintenance window — API unavailable** | **ends ~07:00 (BOD starts after restart); exact EOD-start time not found in code, ops-only knowledge — see §1** | review, not in code | all — relevant to Flow 2's release-scheduler timing, not this flow |
+| **Symphony EOD (End of Day) must complete by** | **before 07:00 — review's stated deadline; exact EOD-start time not in code, ops-only knowledge** | review, not in code | all — relevant to Flow 2's release-scheduler timing, not this flow |
+| **Symphony server restart** | **07:00 — review's stated time** | review, not in code | all |
+| **Symphony BOD (Beginning of Day) runs** | **starts after the 07:00 restart — exact BOD-complete time not in code, ops-only knowledge; this is when Symphony's API is unavailable, from (EOD start, unknown) through (BOD complete, unknown), bounded by the known 07:00 restart in the middle** | review, not in code | all — Flow 2's release-at-open scheduler must not run inside this window |
 | CAS session start | 15:30 | `tk_market_config.cas_start` / `casTimings.fallback.ts:12` | NSECM/BSECM + CNC only (`CAS_SEGMENTS`, `casContext.utils.ts`) |
 | CAS reference-price end / CAS order entry opens | 15:31 | `cas_reference_end` | same |
 | CAS market-order cutoff | 15:36 | `cas_market_end` | same |
@@ -234,6 +254,8 @@ Consolidating every timing this flow and its neighbors depend on, grounded in ac
 | CAS post-close start (AMO stays blocked before this on CAS days) | 15:50 | `cas_post_close_start` | same |
 
 **Confirmed (review item 8): the AMO window itself does not vary by segment, product, or order type** — it's one global pair of constants. The only timing that *is* segment/product-scoped today is CAS (cash-equity + CNC only), and within CAS the only variation is market-vs-limit order type (two different cutoffs), not segment. CAS timings already live in a DB table (`tk_market_config`, 60s cache, `casContext.utils.ts`/`marketConfig.repositories.ts`) — the natural template to extend if the AMO window itself is ever made DB-configurable instead of the current hardcoded constants, once the 15:28-vs-15:40 question above is resolved.
+
+**Confirmed precisely (review item 3): yes, 15:30-15:31 closes new order entry for everyone, not just CAS stocks** — traced directly in `evaluateCas` (`casWindow.utils.ts:117-122`): once `casZoneStarted` (now ≥ `cas_start` 15:30), a **non-CAS stock is blocked with reason `"CLOSED"`** immediately (line 119: `if (!input.isCasStock) return blocked("CLOSED", input)`) — consistent with the ordinary `CUTOFF_DEFAULT`/`CUTOFF_FNO` (both also 15:30) already having closed everyone else at the same instant. A **CAS-eligible stock is blocked with reason `"AUCTION_STARTING"`** specifically until `cas_reference_end` (15:31) (line 120: `if (now.isBefore(at(today, timings.referenceEnd))) return blocked("AUCTION_STARTING", input)`) — the reference-price calculation blackout. Two different code paths, two different reasons, same practical result: no new order entry for any stock in that one minute.
 
 ## 20. Example request/response (review item 3)
 
