@@ -244,10 +244,14 @@ Sorted by time of day, ascending:
 |---|---|---|---|
 | **Symphony EOD (End of Day) must complete by** | **before 07:00 — review's stated deadline; exact EOD-start time not in code, ops-only knowledge** | review, not in code | all — relevant to Flow 2's release-scheduler timing, not this flow |
 | **Symphony server restart** | **07:00 — review's stated time** | review, not in code | all |
-| **Symphony BOD (Beginning of Day) runs** | **starts after the 07:00 restart — exact BOD-complete time not in code, ops-only knowledge; this is when Symphony's API is unavailable, from (EOD start, unknown) through (BOD complete, unknown), bounded by the known 07:00 restart in the middle** | review, not in code | all — Flow 2's release-at-open scheduler must not run inside this window |
+| **Symphony BOD (Beginning of Day) runs** | **starts after the 07:00 restart, takes roughly 10-45 minutes (review's stated range) — exact BOD-complete time still not fixed/in code, this is just the known range; this is when Symphony's API is unavailable, from (EOD start, unknown) through (BOD complete, ~07:10-07:45)** | review, not in code | all — Flow 2's release-at-open scheduler must not run inside this window, and should treat 07:45 as the safe floor, not 07:10, given the range |
 | Broker stops storing AMOs (pre-open freeze starts) | 08:58 | `:74` (`AMO_STOP_TIME`) | all |
 | Stored AMOs sent to exchange | 09:00 | comment, `:70-72` | all |
-| Market open | 09:15 | `marketCalendarCheck.utils.ts:61` (`MARKET_OPEN_TIME`) | all |
+| Pre-open: order entry period (unrestricted) | 09:00-09:05 | exchange rule (review), not in this codebase | all — entry/modification/cancellation for both limit and market orders |
+| Pre-open: order entry period (limit only) | 09:05-09:10 | exchange rule (review), not in this codebase | all — entry/modification/cancellation for limit orders only; no modify/cancel for market orders; last 2 min (09:08-09:10) have a system-driven random closure |
+| Pre-open: order matching & trade confirmation | 09:10-09:12 | exchange rule (review), not in this codebase | all — no new order entry; opening (equilibrium) price determination, order matching, trade confirmation |
+| Pre-open: buffer period | 09:12-09:15 | exchange rule (review), not in this codebase | all — transition from pre-open to Continuous Trading Session; no order activity |
+| Market open (Continuous Trading Session starts) | 09:15 | `marketCalendarCheck.utils.ts:61` (`MARKET_OPEN_TIME`) | all |
 | MIS intraday cutoff | 15:10 | `:63` (`CUTOFF_INTRADAY`) | MIS, any segment |
 | Position-conversion cutoff | 15:10 | `:65` | conversions |
 | MIS square-off cutoff | 15:14 | `:68` | MIS square-off |
@@ -265,16 +269,9 @@ Sorted by time of day, ascending:
 
 **Confirmed (review item 8): the AMO window itself does not vary by segment, product, or order type** — it's one global pair of constants (modulo the 15:26 correction above). The only timing that *is* segment/product-scoped today is CAS (cash-equity + CNC only), and within CAS the only variation is market-vs-limit order type (two different cutoffs), not segment. CAS timings already live in a DB table (`tk_market_config`, 60s cache, `casContext.utils.ts`/`marketConfig.repositories.ts`) — the natural template to extend if the AMO window itself is ever made DB-configurable instead of the current hardcoded constants.
 
-### Exchange pre-open session structure (review, with reference)
+### Exchange pre-open session structure (review, now merged into the main table above)
 
-Review supplied the NSE/BSE-mandated pre-open session structure for 09:00-09:15 — this is exchange rule, not this codebase's own config, included here because **our code today treats the entire 08:58-09:15 span as one undifferentiated pre-open freeze** (no order entry at all, via `AMO_STOP_TIME`/`MARKET_OPEN_TIME`), while the exchange itself actually allows restricted order entry inside part of that window:
-
-| Sub-session | Time | What's allowed |
-|---|---|---|
-| Order entry period (unrestricted) | 09:00-09:05 | Entry, modification, and cancellation for both limit and market orders |
-| Order entry period (limit only) | 09:05-09:10 | Entry/modification/cancellation for limit orders only — no modify/cancel for market orders. Last 2 minutes (09:08-09:10) have a system-driven random closure. |
-| Order matching & trade confirmation | 09:10-09:12 | No new order entry — opening (equilibrium) price determination, order matching, trade confirmation |
-| Buffer period | 09:12-09:15 | Transition from pre-open to Continuous Trading Session; no order activity |
+Review supplied the NSE/BSE-mandated pre-open session structure for 09:00-09:15 — this is exchange rule, not this codebase's own config — and asked for it to live in the main timings table rather than a separate one, so it's now the 4 "Pre-open: ..." rows above, in chronological position between "Stored AMOs sent to exchange" (09:00) and "Market open" (09:15).
 
 **Gap this surfaces, not yet resolved**: this codebase's AMO/order-placement logic doesn't model any of this — it only knows "closed until 09:15" for the whole 08:58-09:15 stretch (and separately, `AMO_STOP_TIME=08:58` governs when the broker stops accepting new *AMO* submissions, a different concern from whether the *exchange's own* pre-open session would accept a live order at say 09:02). Whether Trackk's product actually wants to support live pre-open-session order entry (09:00-09:10, with the limit/market distinction above) is a separate, larger product question beyond this flow's scope — noting it here as a found gap, not proposing to build it in this plan.
 
