@@ -15,4 +15,4 @@ output, not the raw code.
 
 | Flow | Plan | Status |
 |---|---|---|
-| 1 | [Session resolution / placement](flows/flow-01-session-resolution.md) | draft |
+| 1 | [Session resolution / placement](flows/flow-01-session-resolution.md) | worked example |
