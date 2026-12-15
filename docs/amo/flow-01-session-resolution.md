@@ -238,26 +238,30 @@ Separately, `RemoteConfigService` (Firebase Remote Config) exists for boolean fe
 
 Consolidating every timing this flow and its neighbors depend on, grounded in actual code/config (not memory), as the basis for a `tk_market_config`-style config table if/when these move off hardcoded constants:
 
+Sorted by time of day, ascending:
+
 | Timing | Value | Source | Segment/product scope |
 |---|---|---|---|
-| Market open | 09:15 | `marketCalendarCheck.utils.ts:61` (`MARKET_OPEN_TIME`) | all |
-| Default close (CNC/delivery) | 15:30 | `:62` (`CUTOFF_DEFAULT`) | all, unless overridden below |
-| MIS intraday cutoff | 15:10 | `:63` (`CUTOFF_INTRADAY`) | MIS, any segment |
-| FNO (NRML on a derivative segment) cutoff | 15:30 | `:64` (`CUTOFF_FNO`) | NRML + {NSEFO,BSEFO,MCXFO,NCDEX,NSECD,BSECD} |
-| Position-conversion cutoff | 15:10 | `:65` | conversions |
-| MIS square-off cutoff | 15:14 | `:68` | MIS square-off |
-| **AMO batch-gap start** (= market close) | 15:30 | same as default close | all, when `isAMO` |
-| **AMO batch-gap end / broker starts storing** | **15:40 in code — confirmed wrong by the live RMS config screenshot (review item, this round): real value is 15:26, for BSECM/NSECM/BSEFO/NSEFO alike** | `:73` (`AMO_START_TIME`) | all — confirmed genuinely global, not segment/product-varying (verified this round: no `AMO_START_TIME_FNO` or similar exists anywhere, and the RMS screenshot shows the same 15:26 across all 4 segments) |
-| Broker stops storing AMOs (pre-open freeze starts) | 08:58 | `:74` (`AMO_STOP_TIME`) | all |
-| Stored AMOs sent to exchange | 09:00 | comment, `:70-72` | all |
 | **Symphony EOD (End of Day) must complete by** | **before 07:00 — review's stated deadline; exact EOD-start time not in code, ops-only knowledge** | review, not in code | all — relevant to Flow 2's release-scheduler timing, not this flow |
 | **Symphony server restart** | **07:00 — review's stated time** | review, not in code | all |
 | **Symphony BOD (Beginning of Day) runs** | **starts after the 07:00 restart — exact BOD-complete time not in code, ops-only knowledge; this is when Symphony's API is unavailable, from (EOD start, unknown) through (BOD complete, unknown), bounded by the known 07:00 restart in the middle** | review, not in code | all — Flow 2's release-at-open scheduler must not run inside this window |
+| Broker stops storing AMOs (pre-open freeze starts) | 08:58 | `:74` (`AMO_STOP_TIME`) | all |
+| Stored AMOs sent to exchange | 09:00 | comment, `:70-72` | all |
+| Market open | 09:15 | `marketCalendarCheck.utils.ts:61` (`MARKET_OPEN_TIME`) | all |
+| MIS intraday cutoff | 15:10 | `:63` (`CUTOFF_INTRADAY`) | MIS, any segment |
+| Position-conversion cutoff | 15:10 | `:65` | conversions |
+| MIS square-off cutoff | 15:14 | `:68` | MIS square-off |
+| **AMO batch-gap end / broker starts storing** | **15:40 in code — confirmed wrong by the live RMS config screenshot (review item, this round): real value is 15:26, for BSECM/NSECM/BSEFO/NSEFO alike — note this now sorts *before* market close below, see the note under this table** | `:73` (`AMO_START_TIME`) | all — confirmed genuinely global, not segment/product-varying (verified this round: no `AMO_START_TIME_FNO` or similar exists anywhere, and the RMS screenshot shows the same 15:26 across all 4 segments) |
+| Default close (CNC/delivery) | 15:30 | `:62` (`CUTOFF_DEFAULT`) | all, unless overridden below |
+| FNO (NRML on a derivative segment) cutoff | 15:30 | `:64` (`CUTOFF_FNO`) | NRML + {NSEFO,BSEFO,MCXFO,NCDEX,NSECD,BSECD} |
+| **AMO batch-gap start** (= market close) | 15:30 | same as default close | all, when `isAMO` |
 | CAS session start | 15:30 | `tk_market_config.cas_start` / `casTimings.fallback.ts:12` | NSECM/BSECM + CNC only (`CAS_SEGMENTS`, `casContext.utils.ts`) |
 | CAS reference-price end / CAS order entry opens | 15:31 | `cas_reference_end` | same |
 | CAS market-order cutoff | 15:36 | `cas_market_end` | same |
 | CAS limit-order cutoff | 15:37:50 | `cas_limit_end` | same |
 | CAS post-close start (AMO stays blocked before this on CAS days) | 15:50 | `cas_post_close_start` | same |
+
+**Sorting this chronologically surfaces something the unsorted version hid**: the corrected AMO start (15:26) now sorts *before* "AMO batch-gap start" (15:30, = market close). That's not a table-ordering quirk — it means the real broker behavior is "start storing AMOs at 15:26, four minutes *before* the market even closes," which doesn't fit this flow's current two-stage model (market open → AMO_BATCH_GAP → broker storing) at all if 15:26 is correct. This is a direct, visible consequence of the still-open 15:26 fix (see above) — flagging it here since the sort is what made it obvious, not re-deriving the fix itself again.
 
 **Confirmed (review item 8): the AMO window itself does not vary by segment, product, or order type** — it's one global pair of constants (modulo the 15:26 correction above). The only timing that *is* segment/product-scoped today is CAS (cash-equity + CNC only), and within CAS the only variation is market-vs-limit order type (two different cutoffs), not segment. CAS timings already live in a DB table (`tk_market_config`, 60s cache, `casContext.utils.ts`/`marketConfig.repositories.ts`) — the natural template to extend if the AMO window itself is ever made DB-configurable instead of the current hardcoded constants.
 
