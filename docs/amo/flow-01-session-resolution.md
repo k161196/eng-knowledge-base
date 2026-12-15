@@ -19,7 +19,13 @@ Touched functions (all on `main`):
 
 **Out of scope, explicitly not this flow:** releasing/submitting queued orders at market open (Flow 2 — no scheduler exists yet, a queued row currently has nothing that submits it).
 
-**Critical finding, needs confirmation before this ships (review item 1)**: review states the broker (Symphony, via RMS) actually accepts AMO orders from **15:28**, not the `AMO_START_TIME = "15:40"` hardcoded in `marketCalendarCheck.utils.ts:73`. A repo-wide search (code, comments, migrations, this doc's own history) found **zero trace of "15:28" or "15:40" being questioned anywhere** — `15:40` is the only value that exists in this codebase, sourced from a comment citing broker RMS "Start Storing AMO (15:40)". Two possibilities, not yet distinguished: (a) the code constant is stale/wrong by 12 minutes, meaning we needlessly queue orders Symphony would have accepted directly between 15:28-15:40, or (b) "15:28" is this review round's number for a related-but-different RMS timestamp (e.g. an internal RMS cutover start distinct from "orders actually start being stored"). **Needs confirmation from the RMS team directly** before changing the constant — not guessed at here.
+**Resolved (was "critical finding, needs confirmation" in earlier revisions) — confirmed with evidence, not guessed**: review attached a screenshot of the actual live RMS automation config (the system that runs the broker's own "Start/Stop Storing AMO"/"Place AMO" rules), saved at [`assets/rms-amo-automation-config.png`](assets/rms-amo-automation-config.png). It shows, verbatim, per segment:
+- **Start Storing AMO** — BSECM, NSECM, BSEFO, NSEFO — all at **15:26:00** (3:26:00 PM)
+- **Stop Storing AMO** — BSEFO, BSECM, NSEFO, NSECM — all at **08:58:00** (matches `AMO_STOP_TIME` exactly — correct, no change needed)
+- **Place AMO** (stored AMOs sent to exchange) — NSECM, NSEFO, BSECM, BSEFO — all at **09:00:00** (matches the existing code comment exactly — correct)
+- Same screenshot also shows MIS auto-square-off/pre-auto-square-off automation at 15:14/15:15/16:00 for Cash and Derivative segments, corroborating `CUTOFF_INTRADAY_SQUARE_OFF="15:14"`.
+
+**This means `AMO_START_TIME = "15:40"` in `marketCalendarCheck.utils.ts:73` is confirmed wrong — the real, configured value is `15:26`, a 14-minute discrepancy.** Every order placed with `isAMO:true` between 15:26 and 15:40 today is being needlessly queued by this flow's new `AMO_BATCH_GAP` logic (or, before this flow, flatly rejected) when the broker would in fact have accepted it directly. **This is now a confirmed bug to fix, not an open question** — tracked for the next code-work session on this branch (not fixed in this round per the current "plan first, no code" instruction). `AMO_STOP_TIME`/`09:00` release time both check out as already correct.
 
 **Also surfaced by review — a second, unrelated timing gap**: Symphony's own EOD (End of Day) processing must finish before 07:00, the Symphony server restarts at 07:00, and BOD (Beginning of Day) processing runs after that — **during this EOD-to-BOD window, Symphony's API does not work at all**, independent of the AMO acceptance window. This has no current representation anywhere in this codebase (not in `marketCalendarCheck.utils.ts`, not in `marketSession.utils.ts`). It matters most for **Flow 2** (the not-yet-built release scheduler) — a naive "release queued orders at market open" job could try to submit right as Symphony is mid-restart. Noted here since it surfaced in this flow's review, owned by Flow 2's plan.
 
@@ -64,7 +70,7 @@ None — `tk_orders`/`tk_orders_logs` columns unchanged (`order_status` is a fre
 
 ## 4. Test Cases
 
-Grounded in the actual constants in `marketCalendarCheck.utils.ts` (not memory): `MARKET_OPEN_TIME="09:15"`, `CUTOFF_DEFAULT="15:30"` (CNC/delivery, and anything unmatched), `CUTOFF_INTRADAY="15:10"` (MIS, any segment), `CUTOFF_FNO="15:30"` (NRML on a derivative segment: NSEFO/BSEFO/MCXFO/NCDEX/NSECD/BSECD), `CUTOFF_POSITION_CONVERSION="15:10"`, `CUTOFF_INTRADAY_SQUARE_OFF="15:14"`, `AMO_START_TIME="15:40"`, `AMO_STOP_TIME="08:58"`.
+Grounded in the actual constants in `marketCalendarCheck.utils.ts` (not memory): `MARKET_OPEN_TIME="09:15"`, `CUTOFF_DEFAULT="15:30"` (CNC/delivery, and anything unmatched), `CUTOFF_INTRADAY="15:10"` (MIS, any segment), `CUTOFF_FNO="15:30"` (NRML on a derivative segment: NSEFO/BSEFO/MCXFO/NCDEX/NSECD/BSECD), `CUTOFF_POSITION_CONVERSION="15:10"`, `CUTOFF_INTRADAY_SQUARE_OFF="15:14"`, `AMO_START_TIME="15:40"` (**confirmed wrong — see §1, real value is 15:26**), `AMO_STOP_TIME="08:58"` (confirmed correct).
 
 | ID | Scenario | Input | Expected | Type |
 |---|---|---|---|---|
@@ -241,7 +247,7 @@ Consolidating every timing this flow and its neighbors depend on, grounded in ac
 | Position-conversion cutoff | 15:10 | `:65` | conversions |
 | MIS square-off cutoff | 15:14 | `:68` | MIS square-off |
 | **AMO batch-gap start** (= market close) | 15:30 | same as default close | all, when `isAMO` |
-| **AMO batch-gap end / broker starts storing** | **15:40 in code — review states broker RMS config is 15:28; unreconciled, see §1** | `:73` (`AMO_START_TIME`) | all — confirmed genuinely global, not segment/product-varying (verified this round: no `AMO_START_TIME_FNO` or similar exists anywhere) |
+| **AMO batch-gap end / broker starts storing** | **15:40 in code — confirmed wrong by the live RMS config screenshot (review item, this round): real value is 15:26, for BSECM/NSECM/BSEFO/NSEFO alike** | `:73` (`AMO_START_TIME`) | all — confirmed genuinely global, not segment/product-varying (verified this round: no `AMO_START_TIME_FNO` or similar exists anywhere, and the RMS screenshot shows the same 15:26 across all 4 segments) |
 | Broker stops storing AMOs (pre-open freeze starts) | 08:58 | `:74` (`AMO_STOP_TIME`) | all |
 | Stored AMOs sent to exchange | 09:00 | comment, `:70-72` | all |
 | **Symphony EOD (End of Day) must complete by** | **before 07:00 — review's stated deadline; exact EOD-start time not in code, ops-only knowledge** | review, not in code | all — relevant to Flow 2's release-scheduler timing, not this flow |
@@ -253,7 +259,20 @@ Consolidating every timing this flow and its neighbors depend on, grounded in ac
 | CAS limit-order cutoff | 15:37:50 | `cas_limit_end` | same |
 | CAS post-close start (AMO stays blocked before this on CAS days) | 15:50 | `cas_post_close_start` | same |
 
-**Confirmed (review item 8): the AMO window itself does not vary by segment, product, or order type** — it's one global pair of constants. The only timing that *is* segment/product-scoped today is CAS (cash-equity + CNC only), and within CAS the only variation is market-vs-limit order type (two different cutoffs), not segment. CAS timings already live in a DB table (`tk_market_config`, 60s cache, `casContext.utils.ts`/`marketConfig.repositories.ts`) — the natural template to extend if the AMO window itself is ever made DB-configurable instead of the current hardcoded constants, once the 15:28-vs-15:40 question above is resolved.
+**Confirmed (review item 8): the AMO window itself does not vary by segment, product, or order type** — it's one global pair of constants (modulo the 15:26 correction above). The only timing that *is* segment/product-scoped today is CAS (cash-equity + CNC only), and within CAS the only variation is market-vs-limit order type (two different cutoffs), not segment. CAS timings already live in a DB table (`tk_market_config`, 60s cache, `casContext.utils.ts`/`marketConfig.repositories.ts`) — the natural template to extend if the AMO window itself is ever made DB-configurable instead of the current hardcoded constants.
+
+### Exchange pre-open session structure (review, with reference)
+
+Review supplied the NSE/BSE-mandated pre-open session structure for 09:00-09:15 — this is exchange rule, not this codebase's own config, included here because **our code today treats the entire 08:58-09:15 span as one undifferentiated pre-open freeze** (no order entry at all, via `AMO_STOP_TIME`/`MARKET_OPEN_TIME`), while the exchange itself actually allows restricted order entry inside part of that window:
+
+| Sub-session | Time | What's allowed |
+|---|---|---|
+| Order entry period (unrestricted) | 09:00-09:05 | Entry, modification, and cancellation for both limit and market orders |
+| Order entry period (limit only) | 09:05-09:10 | Entry/modification/cancellation for limit orders only — no modify/cancel for market orders. Last 2 minutes (09:08-09:10) have a system-driven random closure. |
+| Order matching & trade confirmation | 09:10-09:12 | No new order entry — opening (equilibrium) price determination, order matching, trade confirmation |
+| Buffer period | 09:12-09:15 | Transition from pre-open to Continuous Trading Session; no order activity |
+
+**Gap this surfaces, not yet resolved**: this codebase's AMO/order-placement logic doesn't model any of this — it only knows "closed until 09:15" for the whole 08:58-09:15 stretch (and separately, `AMO_STOP_TIME=08:58` governs when the broker stops accepting new *AMO* submissions, a different concern from whether the *exchange's own* pre-open session would accept a live order at say 09:02). Whether Trackk's product actually wants to support live pre-open-session order entry (09:00-09:10, with the limit/market distinction above) is a separate, larger product question beyond this flow's scope — noting it here as a found gap, not proposing to build it in this plan.
 
 **Confirmed precisely (review item 3): yes, 15:30-15:31 closes new order entry for everyone, not just CAS stocks** — traced directly in `evaluateCas` (`casWindow.utils.ts:117-122`): once `casZoneStarted` (now ≥ `cas_start` 15:30), a **non-CAS stock is blocked with reason `"CLOSED"`** immediately (line 119: `if (!input.isCasStock) return blocked("CLOSED", input)`) — consistent with the ordinary `CUTOFF_DEFAULT`/`CUTOFF_FNO` (both also 15:30) already having closed everyone else at the same instant. A **CAS-eligible stock is blocked with reason `"AUCTION_STARTING"`** specifically until `cas_reference_end` (15:31) (line 120: `if (now.isBefore(at(today, timings.referenceEnd))) return blocked("AUCTION_STARTING", input)`) — the reference-price calculation blackout. Two different code paths, two different reasons, same practical result: no new order entry for any stock in that one minute.
 
