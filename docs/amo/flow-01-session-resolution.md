@@ -19,6 +19,10 @@ Touched functions (all on `main`):
 
 **Out of scope, explicitly not this flow:** releasing/submitting queued orders at market open (Flow 2 — no scheduler exists yet, a queued row currently has nothing that submits it).
 
+**Critical finding, needs confirmation before this ships (review item 1)**: review states the broker (Symphony, via RMS) actually accepts AMO orders from **15:28**, not the `AMO_START_TIME = "15:40"` hardcoded in `marketCalendarCheck.utils.ts:73`. A repo-wide search (code, comments, migrations, this doc's own history) found **zero trace of "15:28" or "15:40" being questioned anywhere** — `15:40` is the only value that exists in this codebase, sourced from a comment citing broker RMS "Start Storing AMO (15:40)". Two possibilities, not yet distinguished: (a) the code constant is stale/wrong by 12 minutes, meaning we needlessly queue orders Symphony would have accepted directly between 15:28-15:40, or (b) "15:28" is this review round's number for a related-but-different RMS timestamp (e.g. an internal RMS cutover start distinct from "orders actually start being stored"). **Needs confirmation from the RMS team directly** before changing the constant — not guessed at here.
+
+**Also surfaced by review — a second, unrelated timing gap**: Symphony's own EOD (End of Day) processing must finish before 07:00, the Symphony server restarts at 07:00, and BOD (Beginning of Day) processing runs after that — **during this EOD-to-BOD window, Symphony's API does not work at all**, independent of the AMO acceptance window. This has no current representation anywhere in this codebase (not in `marketCalendarCheck.utils.ts`, not in `marketSession.utils.ts`). It matters most for **Flow 2** (the not-yet-built release scheduler) — a naive "release queued orders at market open" job could try to submit right as Symphony is mid-restart. Noted here since it surfaced in this flow's review, owned by Flow 2's plan.
+
 ## 2. API Contract
 
 Schema: `src/contracts/order.contract.ts:23` — `MakeOrderEntrySchema` (interface `MakeOrderEntryRequest`, lines 5-19).
@@ -74,7 +78,7 @@ Grounded in the actual constants in `marketCalendarCheck.utils.ts` (not memory):
 | TC08 | MIS cutoff gap (15:10) is not mistaken for the AMO gap | NSEFO/MIS, `isAMO:true`, `now` 15:11 | no session tag — `cutoff.label` is set so the AMO_BATCH_GAP condition must not fire | unit (implemented) |
 | TC09 | Pre-open freeze (08:58-09:15) is not the batch gap | `isAMO:true`, `now` 09:00 | `isOpen:false`, no session tag | unit (implemented) |
 | TC10 | CAS post-close hold | CAS-eligible stock, `isAMO:true`, during `cas.timings` hold | `isOpen:false`, `session:"AMO_BATCH_GAP"` | unit — **not yet added**, only the non-CAS gap is covered by the current test |
-| TC11 | Holiday / weekend | any `now` on a holiday or weekend | `isOpen:false`, no AMO session tag (full-day closed, not a 10-minute gap) | unit (covered by existing `marketCalendarCheck.test.ts`) |
+| TC11 | Holiday / weekend, isAMO requested | any `now` on a holiday or weekend, `isAMO:true` | **Corrected per review — this was wrong in the previous revision of this doc.** `isInAmoWindow()`'s `!isTradingDay(now)` check means AMO is accepted *all day, immediately* (`isOpen:true, session:"AMO"`) on a non-trading day — never queued, confirmed by the code's own comment (`marketCalendarCheck.utils.ts:71`: "Non-trading days are AMO all day"). | unit — **not yet added as its own assertion**, only implicitly true from the code path; needs an explicit test |
 | TC12 | **Boundary race**: order sent client-side at 15:29:59, received server-side at 15:30:00+ | server `now` is what's evaluated, not client intent | server's receipt time decides the outcome — a request that was "sent before close" but arrives after is treated as post-close, same as any other request at that server time; this is existing, correct, time-of-receipt semantics, not a special case to special-case | unit — **not yet added**, flagged by review (§6) as worth an explicit test so the behavior is asserted, not just incidental |
 | TC13 | Controller: AMO_BATCH_GAP → queue + respond 202 | place order during batch gap | `tk_orders` row `order_status="QUEUED"`, response `202 AMO_ORDER_QUEUED` | integration (implemented, `marketCutoffControllers.test.ts`) |
 | TC14 | Controller: plain CLOSED (no session tag) → still rejects, not queued | market check returns `isOpen:false` with no session | `400 MARKET_CLOSED`, nothing queued | integration (implemented) |
@@ -132,7 +136,7 @@ Two-step OTP flow, confirmed working this session on both environments:
 - Staging: `POST https://stag-api.trackk.in/kyc/v2/auth/verify_mobile_number` → `200` (confirmed live; the direct backend host `stag-backendkyc.trackk.in` is not reachable this way — the gateway host is the right path, mirroring prod's `prod-api.trackk.in` pattern)
 - Second leg (`get_mobile_verification`, needs the OTP code) — not run yet; per this project's standing security boundary, the OTP itself is read from the DB by a human, not queried by the agent. Per review: the table is `tk_user_otp`, on `trackk_prod_db` (prod) / `trackk_stag_db` (staging).
 
-Script (`scripts/get-test-token.ts --phone <n> --otp <code>`) wraps both legs, OTP still supplied by the human. Runner calls `POST /api/order/make-order-entry` directly (no UAT exists — prod and staging are the only two real environments), Firoz's account, 1-share order, during an actual AMO_BATCH_GAP window, then cancels the resulting `QUEUED` row. Not run yet (TC18).
+Script (`scripts/get-test-token.ts --phone <n> --otp <code>`) wraps both legs, OTP still supplied by the human. Runner calls `POST /api/v1/order/order-entry` directly (corrected path — confirmed via `src/routes/orderRoutes.ts:19` + `src/routes/v1/index.ts:63`; no UAT exists — prod and staging are the only two real environments), Firoz's account, 1-share order, during an actual AMO_BATCH_GAP window, then cancels the resulting `QUEUED` row. Not run yet (TC18).
 
 ## 13. Contract fuzzing against Symphony (live server only)
 
@@ -148,12 +152,141 @@ Status: unit + integration for the core session/queueing logic are done and pass
 
 No flag needed for the queueing change itself — it only activates on the `ENABLE_AMO=true` + `ENABLE_MARKET_CLOSE_CHECK` paths that already exist. No migration. The idempotency-key field (§10) needs its own app-version gate, separately decided.
 
-## 16. Open design question — app-facing market session API (review item 1)
+## 16. Market session API — AMO contract (review items 1, 5)
 
-`GET /v1/market/session` (`marketSessionController.ts` → `marketSession.utils.ts`) is a second, **completely separate** session model from the one this flow changes — built later (TKK-811), deliberately not sharing code with `marketCalendarCheck.utils.ts` yet (see that file's own header comment), and it has no AMO concept at all today. Investigated what it would take to add one:
+`GET /v1/market/session` (`marketSessionController.ts` → `marketSession.utils.ts`) is a second, **completely separate** session model from the one this flow changes — built later (TKK-811), deliberately not sharing code with `marketCalendarCheck.utils.ts` yet, and it has no AMO concept at all today.
 
-**Current behavior**: for a normal trading day, `sessionsForNormalDay` builds `[PRE_OPEN 09:00-09:15, REGULAR 09:15-15:30, POST_CLOSE 15:40-16:00]`. Nothing covers 15:30-15:40 (this flow's AMO_BATCH_GAP) or 16:00 through the next day's 09:00 (the entire overnight AMO window) — both report as `CLOSED` with no further detail, so the app's own banner gives the user no signal that an AMO order placed right now would queue, or that one placed a minute from now would go straight to the broker.
+**Confirmed this round: no app consumes this endpoint at all.** A full search of the mobile app (`trackk_new`, `trading-stag` branch) for `market/session`, `MarketSessionResponse`-shaped models, `currentSession`, `nextSession`, `orderWindow` found nothing — the app has never called this endpoint. (No separate web-app repo was found among this org's local checkouts to also check; treat "no known consumer" as strong, not absolute.) This matters directly for review item 2 ("won't break old frontend contract") — it substantially lowers the stakes of the regression risk found in the previous round, since there's no confirmed live consumer of the `status`/`sessions` fields today.
 
-**Proposed fix**: replace the fixed `POST_CLOSE_WINDOW` slot with real `AMO_BATCH_GAP` (15:30-15:40) and `AMO` (15:40 through end of day, plus a leading `AMO` session 00:00-08:58 the next calendar day) sessions, mirroring the constants this flow already added to the order-placement check.
+**Design superseded**: the previous revision proposed modifying `sessionsForNormalDay`'s existing session list, which risked silently changing the `UPCOMING`→`CLOSED` status semantics. **Replacing that with a purely additive design instead**, which sidesteps the regression question entirely rather than resolving it by committee: add a new, optional, top-level field to `MarketSessionResponse` — `amo` — without touching `today`/`status`/`currentSession`/`sessions`/`nextSession` at all. An old app version (or any future client) that doesn't know about this field simply never sees it; nothing existing changes shape or meaning.
 
-**Regression risk found, needs a decision before implementing**: `resolveCurrentState`'s `UPCOMING` status is only returned when the "next session found" is literally `sessions[0]` — i.e., it means "before anything has happened yet today." Adding a leading `AMO` session starting at `00:00` makes that condition impossible to satisfy (there's no longer a "before the first session" gap before 09:00), so the pre-open freeze window (08:58-09:00) would silently change from reporting `UPCOMING` to reporting `CLOSED`. That's a live, already-shipped API contract (TKK-811) with unknown app-side consumers — changing a status value silently is exactly the kind of thing this project's own standards call out as unacceptable. **Needs a product/mobile-team decision**: is `CLOSED` an acceptable replacement for `UPCOMING` in that 2-minute pre-open window, or does `resolveCurrentState` need a different fix (e.g. a session-type-aware check instead of an index-based one) so `UPCOMING` is preserved? Not implemented pending that answer — this is the one piece of review item 1 still fully open.
+**Proposed contract** (request unchanged):
+
+Request: `GET /v1/market/session?exchange=NSE&segment=EQUITY&exchangeInstrumentID=2885` (all existing params, unchanged).
+
+Response — existing fields unchanged, new additive field:
+```json
+{
+  "serverTime": "...",
+  "timezone": "Asia/Kolkata",
+  "exchange": "NSE",
+  "segment": "EQUITY",
+  "today": { "...": "unchanged" },
+  "nextSession": { "...": "unchanged" },
+  "nextTradingDay": { "...": "unchanged" },
+  "orderWindow": { "...": "unchanged, CAS-only, as today" },
+  "amo": {
+    "isAcceptingAmoNow": true,
+    "state": "AMO" ,
+    "batchGapWindow": { "startAt": "2026-12-15T15:30:00+05:30", "endAt": "2026-12-15T15:40:00+05:30" },
+    "amoWindow": { "startAt": "2026-12-15T15:40:00+05:30", "endAt": "2026-12-16T08:58:00+05:30" },
+    "nextTransitionAt": "2026-12-16T08:58:00+05:30"
+  }
+}
+```
+- `state`: one of `"OPEN_MARKET" | "AMO_BATCH_GAP" | "AMO" | "PRE_OPEN_FREEZE"` — a dedicated enum for the AMO lens, not reusing `MarketStatusValue`, so it can't collide with or be confused for the existing `status` field's meaning.
+- `isAcceptingAmoNow`: convenience boolean — true for `AMO` (broker storing immediately), false for `AMO_BATCH_GAP` (would queue) and `PRE_OPEN_FREEZE`.
+- `batchGapWindow`/`amoWindow`: today's instances of the two windows, for the app to render "orders placed now will be sent to the exchange at 09:00" style copy.
+- On holiday/weekend, `state` is always `"AMO"` with `isAcceptingAmoNow:true` all day, matching the corrected TC11 behavior.
+
+**Still open**: this is a proposed contract for discussion, not yet implemented. Needs: (a) sign-off that the additive approach is acceptable instead of resolving the `UPCOMING` question, (b) whether `amo` should be entirely absent from the response when `ENABLE_AMO=false` (mirroring the order-placement feature flag) or always present with `isAcceptingAmoNow:false`.
+
+## 17. Frontend contract reality check (review item 6)
+
+Checked the actual mobile app (`trackk_new`, `trading-stag` branch, pulled to latest `origin/trading-stag` this round), not just the backend's Joi schema — this corrects a few assumptions made earlier in this doc and surfaces one major scope gap.
+
+**Order-placement request, as the app actually builds it** (`lib/core/trading/data/order_payload_builder.dart:19-36`): `clientID, exchangeSegment, exchangeInstrumentID, productType, orderType, orderSide, timeInForce, disclosedQuantity (hardcoded 0), orderQuantity, limitPrice, stopPrice, userID, tradeType, selection_id`.
+- `userID`: **confirmed always sent equal to `clientID`** (`_client`, the same value) — this directly validates the §2 mismatch-rejection decision: the app has never sent, and structurally cannot send, a differing `userID`. The new 400 cannot break any current app version.
+- `isAMO`: **not sent at all** in the main order-ticket flow — only exists (hardcoded `false`, with an explicit "not a thing this app places" comment) on a separate basket-order screen. AMO is entirely unexposed to users today; this backend change alone does not make AMO usable by anyone until the app adds a way to request it.
+- `tradingSymbol`: **not sent** — the app only ever sends `exchangeInstrumentID`. The §2 contract gap (repository code reading an undeclared `tradingSymbol` field) is backend-internal (probably populated server-side via instrument lookup elsewhere), not a client-contract mismatch.
+
+**Order-placement response, as the app actually parses it** (`lib/core/trading/data/order_response_parser.dart`): reads `success`/`status`, `message`, and digs `data.result` for `AppOrderID`/`OrderStatus`/`CancelRejectReason`. **It never inspects the HTTP status code at all** — only `response.data`'s shape. A `202 AMO_ORDER_QUEUED` response is a **wholly new shape the app has zero handling for today** — it would not crash, but it would not recognize "queued" as anything other than an unexpected/absent-`success` response. **This is the real scope gap review item 6 was checking for**: shipping this backend flow does not give any user an AMO experience — the app needs new request fields (a way to ask for AMO) and new response handling (to recognize and display a queued state) before this is end-to-end usable. That app-side work is not part of this backend flow and isn't scoped/estimated here.
+
+**Endpoint path correction**: the app calls `POST $tradingApiBaseUrl/api/v1/order/order-entry` (`lib/core/network/api_constant.dart:429`), not `/api/order/make-order-entry` as earlier drafts of this doc assumed — corrected throughout.
+
+## 18. App-version gating mechanism (review item 2)
+
+The app already has a real force-update mechanism independent of feature flags: `ForceUpdateConfig` (`lib/features/force_update/models/force_update_config.dart`) carries `minBuild`/`latestBuild`/`forceUpdate`/`killSwitch`, compared against the app's own build number to produce a `ForceUpdateAction` (`none|optional|force|killSwitch`). This is the mechanism a backend-required-field rollout (the idempotency key, §10; or any future AMO request field) should gate against — "required once app build ≥ N" — rather than inventing a new gating concept. The exact `minBuild` value for any specific field is a product/mobile-team call, not decided here; this section just confirms the mechanism exists and where it lives.
+
+Separately, `RemoteConfigService` (Firebase Remote Config) exists for boolean feature flags (not version-keyed) — not the right tool for "require field X once on version Y," but potentially useful for a simple "is AMO ordering enabled for this user" kill switch independent of build number.
+
+## 19. Timings reference (review item 1) — for a future market-config table
+
+Consolidating every timing this flow and its neighbors depend on, grounded in actual code/config (not memory), as the basis for a `tk_market_config`-style config table if/when these move off hardcoded constants:
+
+| Timing | Value | Source | Segment/product scope |
+|---|---|---|---|
+| Market open | 09:15 | `marketCalendarCheck.utils.ts:61` (`MARKET_OPEN_TIME`) | all |
+| Default close (CNC/delivery) | 15:30 | `:62` (`CUTOFF_DEFAULT`) | all, unless overridden below |
+| MIS intraday cutoff | 15:10 | `:63` (`CUTOFF_INTRADAY`) | MIS, any segment |
+| FNO (NRML on a derivative segment) cutoff | 15:30 | `:64` (`CUTOFF_FNO`) | NRML + {NSEFO,BSEFO,MCXFO,NCDEX,NSECD,BSECD} |
+| Position-conversion cutoff | 15:10 | `:65` | conversions |
+| MIS square-off cutoff | 15:14 | `:68` | MIS square-off |
+| **AMO batch-gap start** (= market close) | 15:30 | same as default close | all, when `isAMO` |
+| **AMO batch-gap end / broker starts storing** | **15:40 in code — review states broker RMS config is 15:28; unreconciled, see §1** | `:73` (`AMO_START_TIME`) | all — confirmed genuinely global, not segment/product-varying (verified this round: no `AMO_START_TIME_FNO` or similar exists anywhere) |
+| Broker stops storing AMOs (pre-open freeze starts) | 08:58 | `:74` (`AMO_STOP_TIME`) | all |
+| Stored AMOs sent to exchange | 09:00 | comment, `:70-72` | all |
+| **Symphony EOD/BOD maintenance window — API unavailable** | **ends ~07:00 (BOD starts after restart); exact EOD-start time not found in code, ops-only knowledge — see §1** | review, not in code | all — relevant to Flow 2's release-scheduler timing, not this flow |
+| CAS session start | 15:30 | `tk_market_config.cas_start` / `casTimings.fallback.ts:12` | NSECM/BSECM + CNC only (`CAS_SEGMENTS`, `casContext.utils.ts`) |
+| CAS reference-price end / CAS order entry opens | 15:31 | `cas_reference_end` | same |
+| CAS market-order cutoff | 15:36 | `cas_market_end` | same |
+| CAS limit-order cutoff | 15:37:50 | `cas_limit_end` | same |
+| CAS post-close start (AMO stays blocked before this on CAS days) | 15:50 | `cas_post_close_start` | same |
+
+**Confirmed (review item 8): the AMO window itself does not vary by segment, product, or order type** — it's one global pair of constants. The only timing that *is* segment/product-scoped today is CAS (cash-equity + CNC only), and within CAS the only variation is market-vs-limit order type (two different cutoffs), not segment. CAS timings already live in a DB table (`tk_market_config`, 60s cache, `casContext.utils.ts`/`marketConfig.repositories.ts`) — the natural template to extend if the AMO window itself is ever made DB-configurable instead of the current hardcoded constants, once the 15:28-vs-15:40 question above is resolved.
+
+## 20. Example request/response (review item 3)
+
+**Queued (AMO_BATCH_GAP, e.g. 15:35 IST):**
+```bash
+curl -X POST https://stag-api.trackk.in/api/v1/order/order-entry \
+  -H "Authorization: Bearer <jwt>" -H "Content-Type: application/json" \
+  -d '{
+    "clientID": "TF30117",
+    "exchangeSegment": "NSECM",
+    "exchangeInstrumentID": 2885,
+    "productType": "CNC",
+    "orderType": "LIMIT",
+    "orderSide": "BUY",
+    "timeInForce": "DAY",
+    "disclosedQuantity": 0,
+    "orderQuantity": 1,
+    "limitPrice": 1400,
+    "stopPrice": 0,
+    "isAMO": true
+  }'
+```
+```json
+{
+  "payload": { "requestUuid": "TKK..." },
+  "code": "AMO_ORDER_QUEUED",
+  "success": true,
+  "message": "Your after-market order has been queued and will be sent to the exchange when the broker resumes storing AMOs."
+}
+```
+HTTP `202`.
+
+**Rejected — userID mismatch:**
+```bash
+curl -X POST https://stag-api.trackk.in/api/v1/order/order-entry \
+  -H "Authorization: Bearer <jwt>" -H "Content-Type: application/json" \
+  -d '{ "clientID": "TF30117", "userID": "someone-else", "...": "..." }'
+```
+```json
+{ "payload": null, "code": "VALIDATION_FAILED", "success": false, "message": "userID must match clientID" }
+```
+HTTP `400`.
+
+**Live submission (market open, unchanged from today):** same request shape with `isAMO` omitted or `false`; response is the existing Symphony pass-through (`{ "payload": { "result": {...}, "instrumentType": "..." }, "code": "SUCCESS", "success": true }`, HTTP `200`) — not changed by this flow, included here only for contrast with the two new shapes above.
+
+## 21. Database verification needed (review item 7)
+
+Review asked to check the `clientID`/`userID` combination against real data before trusting the mismatch-rejection decision (§2) is safe. §17 found the mobile app always sends them equal, which covers the known client — but historical DB rows could still reflect something else (an old app version, a direct API caller, a backfill). Per this project's standing boundary, I don't query production data myself; the following read-only, aggregate-only (no PII rows returned) query would confirm it, for a human to run:
+
+```sql
+SELECT COUNT(*) AS mismatch_count, COUNT(DISTINCT client_id) AS distinct_clients_affected
+FROM tk_orders
+WHERE user_id IS NOT NULL AND user_id != client_id;
+```
+
+If `mismatch_count` is 0 (expected, given §17), the new validation is safe to ship as a hard rejection. If not, those rows need a look before this validation goes live — it would start rejecting a request shape that evidently already exists somewhere.
