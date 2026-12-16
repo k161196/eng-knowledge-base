@@ -15,7 +15,7 @@ Touched functions (all on `main`):
 - `src/controllers/orderController.ts:533` — `makeOrderEntry` — branches into queueing when `session === "AMO_BATCH_GAP"`, else unchanged (live submit or hard reject)
 - `src/repositories/order.repositories.ts` (new) — `createQueuedAmoOrder(orderRequest, requestUuid, externalPayload)`
 
-**Also in scope per review feedback, not yet implemented — see §16**: the app-facing `GET /v1/market/session` endpoint (`src/controllers/marketSessionController.ts` → `src/utils/marketSession.utils.ts`) has **no AMO concept at all** — a completely separate session model from the order-placement check above, and it currently shows plain `CLOSED` through the entire AMO_BATCH_GAP and broker-AMO-window stretch (15:30 today through 09:00 the next trading day). An app user placing an AMO order during this flow's queueing window sees the app's own session banner say the market is just "closed", with no indication their order queued or when it'll reach the exchange. Flagged by review as part of Flow 1's scope — design and open question in §16, not yet implemented pending a decision on a status-semantics regression risk found while investigating it.
+**Also in scope per review feedback, not yet implemented — see §16**: the app-facing `GET /api/v1/market/session` endpoint (`src/controllers/marketSessionController.ts` → `src/utils/marketSession.utils.ts`) has **no AMO concept at all** — a completely separate session model from the order-placement check above, and it currently shows plain `CLOSED` through the entire AMO_BATCH_GAP and broker-AMO-window stretch (15:30 today through 09:00 the next trading day). An app user placing an AMO order during this flow's queueing window sees the app's own session banner say the market is just "closed", with no indication their order queued or when it'll reach the exchange. Flagged by review as part of Flow 1's scope — design and open question in §16, not yet implemented pending a decision on a status-semantics regression risk found while investigating it.
 
 **Out of scope, explicitly not this flow:** releasing/submitting queued orders at market open (Flow 2 — no scheduler exists yet, a queued row currently has nothing that submits it).
 
@@ -69,6 +69,11 @@ Responses:
 - `400 marketBlockedResponse` — unchanged — when `!market.isOpen` and not the batch gap (CLOSED / pre-open freeze / holiday / weekend)
 - `400 VALIDATION_FAILED "userID must match clientID"` — new
 - Live-submission responses — unchanged existing Symphony pass-through
+
+**Contract finalized against frontend review (confirmed in `api-contract-changes.md`, same decision applies here) — minimal diff over today's shape, not a new wrapper:**
+- The queued (`202`) response keeps the exact same `payload.result` shape the app already parses (`{AppOrderID, OrderStatus}`), just with `AppOrderID: null` and `OrderStatus: "AMO_ORDER_QUEUED"` — the app's existing `data.result.AppOrderID`/`OrderStatus` read path needs no new branching.
+- `requestUuid` is added as a sibling field on `payload` (next to `result`, not inside it), and is sent on **every** order-entry response — live (regular hours, live AMO window) and queued alike — not only the queued path. Every order gets a `requestUuid` at request time regardless of outcome.
+- See §20 below for the corrected example bodies for all three outcomes.
 
 ## 3. State/Data changes
 
@@ -184,7 +189,7 @@ No flag needed for the queueing change itself — it only activates on the `ENAB
 
 ## 16. Market session API — AMO contract (review items 1, 5)
 
-`GET /v1/market/session` (`marketSessionController.ts` → `marketSession.utils.ts`) is a second, **completely separate** session model from the one this flow changes — built later (TKK-811), deliberately not sharing code with `marketCalendarCheck.utils.ts` yet, and it has no AMO concept at all today.
+`GET /api/v1/market/session` (`marketSessionController.ts` → `marketSession.utils.ts`) is a second, **completely separate** session model from the one this flow changes — built later (TKK-811), deliberately not sharing code with `marketCalendarCheck.utils.ts` yet, and it has no AMO concept at all today.
 
 **Confirmed this round: no app consumes this endpoint at all.** A full search of the mobile app (`trackk_new`, `trading-stag` branch) for `market/session`, `MarketSessionResponse`-shaped models, `currentSession`, `nextSession`, `orderWindow` found nothing — the app has never called this endpoint. (No separate web-app repo was found among this org's local checkouts to also check; treat "no known consumer" as strong, not absolute.) This matters directly for review item 2 ("won't break old frontend contract") — it substantially lowers the stakes of the regression risk found in the previous round, since there's no confirmed live consumer of the `status`/`sessions` fields today.
 
@@ -192,7 +197,7 @@ No flag needed for the queueing change itself — it only activates on the `ENAB
 
 **Proposed contract** (request unchanged):
 
-Request: `GET /v1/market/session?exchange=NSE&segment=EQUITY&exchangeInstrumentID=2885` (all existing params, unchanged).
+Request: `GET /api/v1/market/session?exchange=NSE&segment=EQUITY&exchangeInstrumentID=2885` (all existing params, unchanged).
 
 Response — existing fields unchanged, new additive field:
 ```json
@@ -324,13 +329,17 @@ curl -X POST https://stag-api.trackk.in/api/v1/order/order-entry \
 ```
 ```json
 {
-  "payload": { "requestUuid": "TKK..." },
+  "payload": {
+    "result": { "AppOrderID": null, "OrderStatus": "AMO_ORDER_QUEUED" },
+    "instrumentType": "NSECM",
+    "requestUuid": "TKK-a1b2c3"
+  },
   "code": "AMO_ORDER_QUEUED",
   "success": true,
   "message": "Your after-market order has been queued and will be sent to the exchange when the broker resumes storing AMOs."
 }
 ```
-HTTP `202`.
+HTTP `202`. **Corrected per frontend review (see `api-contract-changes.md`):** the earlier revision of this example showed `payload: { requestUuid }` only, with no `result` field at all — that was too divergent from today's shape and would have forced new app-side branching. The `payload.result` wrapper stays exactly as today, just with `AppOrderID: null` and the new `OrderStatus` value; `requestUuid` is an additive sibling.
 
 **Rejected — userID mismatch:**
 ```bash
@@ -343,11 +352,15 @@ curl -X POST https://stag-api.trackk.in/api/v1/order/order-entry \
 ```
 HTTP `400`.
 
-**Live submission (market open, unchanged from today):** same request shape with `isAMO` omitted or `false`; response is the existing Symphony pass-through (`{ "payload": { "result": {...}, "instrumentType": "..." }, "code": "SUCCESS", "success": true }`, HTTP `200`) — not changed by this flow, included here only for contrast with the two new shapes above.
+**Live submission (market open, or live AMO window with Symphony reachable — both unchanged from today, `isAMO` omitted/`false`/`true`):** same Symphony pass-through as today (`payload.result.AppOrderID`/`OrderStatus` unchanged), with one addition confirmed by frontend review: `requestUuid` is now sent here too, as a sibling on `payload`, same as the queued case above — not only on the queued path:
+```json
+{ "payload": { "result": { "AppOrderID": "1100000012345678", "OrderStatus": "PLACED" }, "instrumentType": "NSECM", "requestUuid": "TKK-a1b2c3" }, "code": "SUCCESS", "success": true, "message": "Order placed." }
+```
+HTTP `200`.
 
 **Market session API — the other API this flow changes (§16), e.g. 15:35 IST, same AMO_BATCH_GAP moment as the first example above:**
 ```bash
-curl -X GET "https://stag-api.trackk.in/v1/market/session?exchange=NSE&segment=EQUITY&exchangeInstrumentID=2885" \
+curl -X GET "https://stag-api.trackk.in/api/v1/market/session?exchange=NSE&segment=EQUITY&exchangeInstrumentID=2885" \
   -H "Authorization: Bearer <jwt>"
 ```
 ```json

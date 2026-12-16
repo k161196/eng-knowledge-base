@@ -74,22 +74,26 @@ Basket-level outcome, in priority order:
 
 ### Response — queued basket (new, 202)
 
-A queued response never contains broker results (nothing was submitted), so it cannot reuse the existing `{ orders: [...], successCount, failureCount }` live-response shape (`orderController.ts:792`) — that shape's per-item fields (`appOrderID`, `message` from `buildBasketOrderResultItem`) have no meaning pre-submission. New, additive shape, modeled directly on the single-order `202 AMO_ORDER_QUEUED` ack (`orderController.ts:607`):
+**Design superseded per frontend review (confirmed in `api-contract-changes.md`) — minimal diff over today's live shape, not a separate wrapper.** The original design below this note reused the single-order `202 AMO_ORDER_QUEUED` ack shape (`payload: QueuedBasketOrderResponse`) on the reasoning that a queued response "never contains broker results, so it cannot reuse the live shape." Frontend review rejected that: a brand-new top-level wrapper makes the app's existing basket parser (`OrderPlacementResult`, §16) unable to reuse anything at all. The corrected design instead **reuses the existing `{ orders: [...], successCount, failureCount }` live-response shape verbatim** (`orderController.ts:792`), with `appOrderID: null` per queued leg (same null-for-not-yet-at-broker convention Flow 1 uses on single orders) and two additive fields:
 
 ```ts
-interface QueuedBasketOrderResponse {
-  basketGroupId: string;       // same CSPRNG shape as requestUuid (newRequestUUID(), orderController.ts:364), one per basket
-  orders: {
-    requestUuid: string;       // one per leg, from createQueuedAmoOrder's existing per-call generation
-    exchangeSegment: string;
-    exchangeInstrumentID: number;
-    orderSide: string;
-    orderQuantity: number;
-    status: "QUEUED";
-  }[];
+interface BasketOrderResultItem {         // unchanged existing per-item shape
+  error: boolean;
+  appOrderID: string | null;              // null for a queued leg — new usage of an existing field
+  requestUuid: string;                    // NEW — one per leg, from createQueuedAmoOrder's existing per-call generation; sent on EVERY leg, live or queued
+  exchangeSegment: string;
+  exchangeInstrumentID: number;
+  orderSide: string;
+  message: string;
+}
+interface BasketOrderResponse {           // unchanged existing top-level shape
+  orders: BasketOrderResultItem[];
+  successCount: number;
+  failureCount: number;
+  basketGroupId?: string;                 // NEW — only present when this call queued (every leg isAMO:true, AMO_BATCH_GAP); same CSPRNG shape as requestUuid (newRequestUUID(), orderController.ts:364), one per basket
 }
 ```
-`200 { code: "BASKET_AMO_QUEUED", success: true, payload: QueuedBasketOrderResponse }` — new string code, following the same ad-hoc-literal convention `"AMO_ORDER_QUEUED"`/`"MARKET_CLOSED"`/`"BASKET_ORDER_FAILED"` already use (none of these are in the shared `GeneralApiResponseCode` enum, `src/constants/api-response.constant.ts`, and this one shouldn't be either — it's a one-off business event, same category as its siblings).
+`200 { orders, successCount, failureCount, basketGroupId }` — same status code and top-level shape as today's live response (no new `code`/`payload` wrapper). The app's existing `orders`/`successCount`/`failureCount` read path needs no new branching; it only needs to additionally read `requestUuid` (always) and `basketGroupId` (when present, to know the call queued).
 
 ### Response — per-leg queued/live visibility on reads (requirement 3, read side)
 
@@ -172,7 +176,7 @@ CREATE TABLE IF NOT EXISTS `tk_basket_amo_queue_links` (
 | TC10 | N-leg atomic queue failure | 3-leg basket, 3rd leg's DB insert forced to fail | **zero** rows committed for legs 1-2 (transaction rollback) — this is the §3 atomicity fix under direct test | integration |
 | TC11 | `basket_group_id` shared across legs | 3-leg basket, all AMO_BATCH_GAP | all 3 `tk_orders` rows share one `basket_group_id`, 3 distinct `request_uuid`s | integration |
 | TC12 | Basket at `MAX_BASKET_ORDER_SIZE` (20 legs), all queue-eligible | 20-leg basket, `now` 15:33 | 20 rows queued atomically, one `basket_group_id`, response lists 20 `requestUuid`s | integration |
-| TC13 | Queued-basket response shape | any queueing basket | response matches `QueuedBasketOrderResponse` exactly — no leftover live-response fields (`appOrderID`, `message`, etc.) | unit |
+| TC13 | Queued-basket response shape | any queueing basket | response matches the existing `{orders, successCount, failureCount}` shape with `basketGroupId` present and every leg carrying `appOrderID:null` + `requestUuid` (per the corrected, minimal-diff design above) — not a separate wrapper | unit |
 | TC14 | Live-basket response shape unaffected | all-open basket | response byte-identical in shape to today's (golden, §9) | unit (regression) |
 | TC15 | Read-side `basketGroupId` visibility | order-history fetch after TC03 | each returned leg row carries the same `basketGroupId`, `order_status:"QUEUED"` | integration |
 | TC16 | Live: 3-leg basket placed + released during a real AMO_BATCH_GAP window | Firoz test account, minimum size per leg | queued ack received, legs visible as QUEUED with shared group id, then cancelled before any scheduler exists to release them | live — not yet run (Flow 2 dependency, see §12) |
@@ -258,7 +262,7 @@ The key modeling decision: `ReleaseGroup` is the **only** action allowed to move
 Same standing constraint as Flow 1 — no UAT/sandbox, live prod/staging only, Firoz's test account, minimum size, immediately cancelled. **Blocked on Flow 2**: queueing a basket (this flow) can be verified live today (place during a real AMO_BATCH_GAP window, confirm N `QUEUED` rows with a shared `basket_group_id`), but **releasing** it cannot be end-to-end verified until Flow 2's scheduler exists — there is currently nothing that submits a `QUEUED` row at all, basket or single. TC16 in §4 is written against this reality: queue + inspect + cancel, not queue + release + confirm live fill.
 
 ```bash
-curl -X POST https://stag-api.trackk.in/api/v1/order/basket-order-entry \
+curl -X POST https://stag-api.trackk.in/api/v1/order/basket-order \
   -H "Authorization: Bearer <jwt>" -H "Content-Type: application/json" \
   -d '{
     "orders": [
@@ -274,20 +278,17 @@ curl -X POST https://stag-api.trackk.in/api/v1/order/basket-order-entry \
     ]
   }'
 ```
-Expected, if run at e.g. 15:33 IST (inside the AMO_BATCH_GAP window):
+Expected, if run at e.g. 15:33 IST (inside the AMO_BATCH_GAP window) — corrected per frontend review to the minimal-diff shape (§2):
 ```json
 {
-  "payload": {
-    "basketGroupId": "TKK...",
-    "orders": [
-      { "requestUuid": "TKK...A", "exchangeSegment": "NSECM", "exchangeInstrumentID": 2885, "orderSide": "BUY", "orderQuantity": 1, "status": "QUEUED" },
-      { "requestUuid": "TKK...B", "exchangeSegment": "NSECM", "exchangeInstrumentID": 1660, "orderSide": "BUY", "orderQuantity": 1, "status": "QUEUED" },
-      { "requestUuid": "TKK...C", "exchangeSegment": "NSECM", "exchangeInstrumentID": 11536, "orderSide": "BUY", "orderQuantity": 1, "status": "QUEUED" }
-    ]
-  },
-  "code": "BASKET_AMO_QUEUED",
-  "success": true,
-  "message": "Your after-market basket has been queued and will be sent to the exchange together when the broker resumes storing AMOs."
+  "orders": [
+    { "error": false, "appOrderID": null, "requestUuid": "TKK...A", "exchangeSegment": "NSECM", "exchangeInstrumentID": 2885, "orderSide": "BUY", "message": "Order queued" },
+    { "error": false, "appOrderID": null, "requestUuid": "TKK...B", "exchangeSegment": "NSECM", "exchangeInstrumentID": 1660, "orderSide": "BUY", "message": "Order queued" },
+    { "error": false, "appOrderID": null, "requestUuid": "TKK...C", "exchangeSegment": "NSECM", "exchangeInstrumentID": 11536, "orderSide": "BUY", "message": "Order queued" }
+  ],
+  "successCount": 3,
+  "failureCount": 0,
+  "basketGroupId": "TKK..."
 }
 ```
 HTTP `202`. Follow-up: cancel all three via flow 3's existing single-leg cancel, one call per `requestUuid`/row (§1a's "basket cancel = N individual cancels" reuse).
@@ -302,9 +303,9 @@ unit (TC01-TC09) → property (fast-check, §6) → mutation (Stryker, §7) → 
 
 ## 16. Round-2 validation additions
 
-**Live-test route correction.** §12's live-verification curl targets `.../order/basket-order-entry` — the actual registered route is `POST /api/order/basket-order` (`orderRoutes.ts:20`, mounted at `index.ts:81`). Fix before running the live test.
+**Live-test route correction.** The real registered route is mounted at **both** `POST /api/v1/order/basket-order` (`v1Router`, `src/routes/v1/index.ts:63`) and `POST /api/order/basket-order` (legacy mount, `orderRoutes.ts:20`, `index.ts:81`) — same handler either way; §12 uses the `/api/v1` one as canonical.
 
-**Frontend read-side gap, confirmed, not previously flagged.** Beyond §0/§15's stated gap that the app can't yet *send* per-leg `isAMO`, the read side can't parse this flow's new response shape either: `OrderPlacementResult` (`order_placement_models.dart:69-104`) only parses an aggregate `success`/`message`/`orderCount` from the basket response today — no per-leg fields at all. Consuming this flow's new `QueuedBasketOrderResponse.orders[]` per-leg breakdown (§2) is new frontend parsing work, not just a sending-side gap.
+**Frontend read-side gap, confirmed, not previously flagged — narrower than first thought after the minimal-diff correction above.** Beyond §0/§15's stated gap that the app can't yet *send* per-leg `isAMO`, `OrderPlacementResult` (`order_placement_models.dart:69-104`) only parses an aggregate `success`/`message`/`orderCount` from the basket response today — not the real `{orders, successCount, failureCount}` shape at all (a separate, pre-existing contract-doc bug, not specific to this flow). Once that baseline parser is corrected to match today's actual response, consuming this flow's two additive fields (`requestUuid` per leg, always; `basketGroupId`, when the call queued) is a small addition, not new per-leg parsing from scratch — the minimal-diff design (§2) was chosen specifically to keep this gap small.
 
 **CAS-eligible cutoffs — confirmed inherited for free, not a flat assumption.** `findClosedMarketForBasket` (`orderController.ts:148-159`) already resolves a per-leg `CasContext` via `resolveCasContext` and threads it into `checkMarketOpenFromFile`, which already differentiates CAS-eligible vs non-CAS cutoffs internally. This flow's `isAMO` addition to that same per-leg context doesn't touch or flatten that resolution — PRD §6's CAS table is preserved per leg with no new logic needed. Stated explicitly here since it wasn't previously spelled out and could otherwise read as an open question.
 

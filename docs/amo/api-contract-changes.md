@@ -117,12 +117,7 @@ Both are **optional, additive, non-blocking** — the order queues regardless of
 | `priceBandWarning` object | **NEW** — proposed, Flow 10 §1a. Not built yet. |
 | Everything else in the request body | **EXISTING** — unchanged, same contract as today's order-entry. |
 
-**Rejection instead of queueing** — symbol banned/suspended/delisted or any other order-level rejection. **NEW response shape**, proposed, Flow 10:
-
-```json
-// 400 Bad Request
-{ "payload": null, "code": "AMO_SYMBOL_INELIGIBLE", "success": false, "message": "This stock is currently not tradable." }
-```
+**Symbol banned/suspended/delisted is not a synchronous order-entry rejection — corrected, cross-checked against Flow 10's actual design.** An earlier draft of this doc showed a synchronous `400 AMO_SYMBOL_INELIGIBLE` here, implying the eligibility check runs at order-entry call time. Flow 10 §1/§16 designs this differently: the symbol-ban check (`checkAmoSymbolEligibility`) runs **asynchronously, at release/retry time**, called by Flow 2's scheduler just before resubmitting a queued order to Symphony — not at the original order-entry call, which still returns `202 AMO_ORDER_QUEUED` (case (c) above) regardless of symbol eligibility. A banned symbol surfaces later as `order_status: "SUBMISSION_FAILED"` on the orderbook read (step 3), with the reason catalogued via the same `tk_order_error_catalog` mechanism (`code: "SYMBOL_BANNED"`), not as an immediate HTTP error.
 
 **Full catalog of rejection codes/copy** — compiled from the backend's real error catalog (`tk_order_error_catalog`, read end-to-end this round) plus Figma's dev-ready mockups. These are today's **existing**, already-shipped rejection reasons shown at **read time** on a resolved order (not new codes this work introduces) — listed in full per feedback, since the doc previously only showed one example (`SYMBOL_BANNED`):
 
@@ -183,7 +178,14 @@ Both are **optional, additive, non-blocking** — the order queues regardless of
 | `SCRIP_BLOCKED` | Trading in this stock isn't allowed right now. |
 | `SERVICE_UNAVAILABLE` | The exchange isn't accepting orders right now. Please try again shortly. |
 
-`AMO_SYMBOL_INELIGIBLE`/`AMO_STOPPED` are the two codes directly relevant to *pre-submission* AMO rejection (Flow 10); the rest of the table is the full existing rejection-reason catalog surfaced when a resolved order comes back `REJECTED` on a later read (step 3) — same catalog, same copy, no new codes added by this work beyond the AMO-specific two.
+All of the above are today's **existing** catalog, already shipped. Flow 10 adds two **new** codes to this same catalog for AMO-specific release-time rejection (both async — surfaced as `order_status: "SUBMISSION_FAILED"` on the orderbook read, step 3, never as a synchronous order-entry HTTP error):
+
+| Code | User-facing copy | Status |
+|---|---|---|
+| `SYMBOL_BANNED` | This stock is currently not tradable. | **NEW** — proposed, Flow 10 §16. Scheduler-side pre-resubmission check (`checkAmoSymbolEligibility`), not an order-entry-time check. |
+| `SYMPHONY_404_AMBIGUOUS_ESCALATED` | (copy not yet decided — Flow 10 §17, resolving a 404-ambiguity risk, open question) | **NEW** — proposed, Flow 10 §17. |
+
+`AMO_STOPPED` (existing, in the table above) is the one already-catalogued code closest to "AMO not accepted right now," and is also release-time/read-time only, same as the two new codes — there is no synchronous `400`-style symbol-eligibility rejection anywhere in this flow's or Flow 10's design.
 
 ### Basket orders
 
@@ -355,13 +357,18 @@ curl -X DELETE "https://api.trackk.in/api/v1/order/cancel-order?appOrderID=11000
 ```
 
 ```json
-// 200 — cancelled before ever reaching the broker. Response shape: EXISTING, unchanged.
-{ "status": "CANCELLED", "requestUuid": "TKK-a1b2c3" }
+// 200 — cancelled before ever reaching the broker, resolved DB-only. Code name per Flow 3 §2's actual design.
+{ "code": "ORDER_CANCELLED_QUEUED", "requestUuid": "TKK-a1b2c3" }
 ```
 
 ```json
-// 409 — NEW status value + NEW response, proposed Flow 2/3. Doesn't exist today at all.
-{ "status": "ORDER_SUBMITTING", "message": "This order is being sent to the exchange right now and can no longer be cancelled." }
+// 409 — NEW code, proposed Flow 2/3 (reserved for the SUBMITTING mutex window). Doesn't exist today at all.
+{ "code": "ORDER_SUBMITTING", "message": "This order is being sent to the exchange right now and can no longer be cancelled." }
+```
+
+```json
+// 400 — NEW, proposed Flow 3. Returned before any Symphony call, unlike today's post-hoc terminal check.
+{ "code": "ORDER_ALREADY_TERMINAL", "message": "This order has already been cancelled, rejected or filled." }
 ```
 
 Same `requestUuid`/`appOrderID` choice applies to modify — a queued order must be modifiable by `requestUuid` too, since it has no `appOrderID` yet:
@@ -378,6 +385,10 @@ curl -X PUT https://api.trackk.in/api/v1/order/modify-order \
 curl -X PUT https://api.trackk.in/api/v1/order/modify-order \
   -H "Authorization: Bearer <jwt>" -H "Content-Type: application/json" \
   -d '{ "appOrderID": "1100000012345678", "limitPrice": 1420, "orderQuantity": 50 }'
+```
+```json
+// 200 — same new-code pattern as cancel above, per Flow 3 §2.
+{ "code": "ORDER_MODIFIED_QUEUED" }
 ```
 
 | Field | Status |
@@ -449,7 +460,7 @@ Additive to the existing response — surfaces funds reserved by all of this cli
 | `fundCheck` | order-entry | **NEW** object, present whenever its flag is on | 6 | proposed |
 | `priceBandWarning` | order-entry | **NEW** object, present only when price is out of band | 10 | proposed |
 | `availableBalance` / `heldForOrders` | wallet balance | **NEW** fields (`balance` field existing) | 6 | proposed |
-| `AMO_SYMBOL_INELIGIBLE`, `AMO_STOPPED`, full rejection-copy catalog | order-entry / orderbook read | **EXISTING catalog**, 2 codes **NEW** for pre-submission AMO rejection | 10 | mixed |
+`SYMBOL_BANNED`, `SYMPHONY_404_AMBIGUOUS_ESCALATED`, full rejection-copy catalog | orderbook read (async, release-time) | **EXISTING catalog**, 2 codes **NEW** for AMO release-time rejection — no synchronous order-entry rejection exists | 10 | mixed |
 | Basket response (a) `{orders, successCount, failureCount}` | basket-order | **EXISTING** — zero change | — | already live |
 | Basket response (b), same shape + `requestUuid` per leg + `basketGroupId` | basket-order | **NEW fields only, same shape, homogeneous-only** | 9 | proposed |
 | `isAMO` per leg (request) | basket-order | **NEW** per-leg use of an existing field | 9 | proposed |

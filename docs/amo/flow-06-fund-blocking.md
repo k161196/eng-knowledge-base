@@ -41,7 +41,7 @@ Touched functions:
 
 **No request contract change.** Still `MakeOrderEntryRequest` (`src/contracts/order.contract.ts:5-19`), still validated by `MakeOrderEntrySchema` — this flow adds no new client-supplied field.
 
-**Response: additive to Flow 1's `202 AMO_ORDER_QUEUED` payload** (`src/controllers/orderController.ts:612`, documented in Flow 1's doc §20 as `{ payload: { requestUuid }, code: "AMO_ORDER_QUEUED", success: true, message: "..." }`). New optional field on `payload`, nothing else in the existing shape changes:
+**Response: additive to Flow 1's `202 AMO_ORDER_QUEUED` payload** (`src/controllers/orderController.ts:612`, documented in Flow 1's doc §20 — corrected shape: `{ payload: { result: {AppOrderID: null, OrderStatus: "AMO_ORDER_QUEUED"}, instrumentType, requestUuid }, code: "AMO_ORDER_QUEUED", success: true, message: "..." }`). New optional field on `payload`, sibling of `result`/`requestUuid`, nothing else in the existing shape changes:
 
 ```ts
 interface AmoFundCheckWarning {
@@ -54,8 +54,10 @@ interface AmoFundCheckWarning {
 }
 
 interface AmoOrderQueuedPayload {
+  result: { AppOrderID: string | null; OrderStatus: string }; // unchanged shape, Flow 1
+  instrumentType: string;            // unchanged, Flow 1
   requestUuid: string;               // unchanged, Flow 1
-  fundCheck?: AmoFundCheckWarning;   // new, optional — present whenever the AMO fund-check flag is on (see §15); entirely absent when the flag is off, so an old/unaware client sees exactly Flow 1's shape
+  fundCheck?: AmoFundCheckWarning;   // new, optional — present whenever the AMO fund-check flag is on (see §15), regardless of status; entirely absent when the flag is off, so an old/unaware client sees exactly Flow 1's shape
 }
 ```
 
@@ -204,6 +206,8 @@ curl -X POST https://stag-api.trackk.in/api/v1/order/order-entry \
 ```json
 {
   "payload": {
+    "result": { "AppOrderID": null, "OrderStatus": "AMO_ORDER_QUEUED" },
+    "instrumentType": "NSECM",
     "requestUuid": "TKK-a1b2c3",
     "fundCheck": {
       "status": "LIKELY_INSUFFICIENT",
@@ -219,12 +223,14 @@ curl -X POST https://stag-api.trackk.in/api/v1/order/order-entry \
   "message": "Your after-market order has been queued and will be sent to the exchange when the broker resumes storing AMOs."
 }
 ```
-HTTP `202`. Order is queued regardless of `status`.
+HTTP `202`. Order is queued regardless of `status`. **Shape corrected per frontend review (`api-contract-changes.md`):** `payload.result` keeps the same `{AppOrderID, OrderStatus}` fields the app already parses (`AppOrderID:null` for a queued order), `requestUuid`/`fundCheck` are additive siblings — not a replacement wrapper.
 
 **Same request, funds look sufficient:**
 ```json
 {
   "payload": {
+    "result": { "AppOrderID": null, "OrderStatus": "AMO_ORDER_QUEUED" },
+    "instrumentType": "NSECM",
     "requestUuid": "TKK-d4e5f6",
     "fundCheck": { "status": "SUFFICIENT", "estimatedRequired": 70000, "otherQueuedRequired": 0, "available": 90000, "shortfall": 0, "message": null }
   },
@@ -237,6 +243,17 @@ HTTP `202`.
 
 **Same request, fund-check flag off (Flow 1 behavior, unchanged):**
 ```json
-{ "payload": { "requestUuid": "TKK-g7h8i9" }, "code": "AMO_ORDER_QUEUED", "success": true, "message": "Your after-market order has been queued and will be sent to the exchange when the broker resumes storing AMOs." }
+{ "payload": { "result": { "AppOrderID": null, "OrderStatus": "AMO_ORDER_QUEUED" }, "instrumentType": "NSECM", "requestUuid": "TKK-g7h8i9" }, "code": "AMO_ORDER_QUEUED", "success": true, "message": "Your after-market order has been queued and will be sent to the exchange when the broker resumes storing AMOs." }
 ```
-HTTP `202`.
+HTTP `202`. `fundCheck` key is entirely absent (not `null`) when the flag is off.
+
+**Wallet / Available Balance read — `GET /api/v1/user/getBalance`, the endpoint `userService.getBalance` serves (§0 Gap 1), with this flow's additive fields:**
+```bash
+curl https://stag-api.trackk.in/api/v1/user/getBalance \
+  -H "Authorization: Bearer <jwt>"
+```
+```diff
+-{ "balance": 20000.0 }
++{ "balance": 20000.0, "availableBalance": 15000.0, "heldForOrders": 5000.0 }
+```
+`availableBalance`/`heldForOrders` reuse the same `otherQueuedRequired`-style query this flow already builds for `fundCheck` (§0 Gap 1) — not a new calculation, a second consumer of it.

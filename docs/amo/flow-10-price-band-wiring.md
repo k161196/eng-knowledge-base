@@ -89,6 +89,8 @@ async function markAmoOrderSubmissionFailed(
 
 `detail` keeps today's free-text message (Symphony's raw error / "Symphony response missing AppOrderID") for debugging; `code` is the new, stable, matchable field. `raw_response` stays a JSON text column — this is a payload-shape change, not a DB schema change (§3). Confirmed via repo-wide grep that `raw_response` is **write-only** in this codebase (every one of its ~15 occurrences across `main` and STG is a `JSON.stringify(...)` assignment; none is read back) — safe to change its JSON shape without a code-side reader to update. Not confirmed: whether an external admin/support tool outside this repo parses `raw_response.reason` as a bare string — flagged, needs a quick check with whoever owns that tooling before cutover, not assumed safe.
 
+**Cross-referenced in `api-contract-changes.md` — confirms this flow's asynchronous, release-time framing is the correct one.** An earlier draft of the consolidated frontend contract doc had incorrectly modeled symbol-ban rejection as a synchronous `400` at order-entry call time; that's been corrected to match this flow's actual design: `checkAmoSymbolEligibility` runs only at scheduler release/retry time (Flow 2), never synchronously inside `makeOrderEntry`/`queueAsAmo` — an AMO order always gets `202 AMO_ORDER_QUEUED` regardless of symbol eligibility, and a banned symbol only surfaces later as `order_status: "SUBMISSION_FAILED"` on an orderbook read, with `SYMBOL_BANNED` added as a new row in `tk_order_error_catalog` for that read-time display.
+
 | Field | Type | Required | Source | Validation |
 |---|---|---|---|---|
 | `AmoSymbolEligibilityCheck.exchangeSegment` | string | Y | `tk_orders.exchange_segment` (stored at queue time) | — |

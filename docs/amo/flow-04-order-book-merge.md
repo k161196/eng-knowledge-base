@@ -46,6 +46,7 @@ No existing Joi schema or typed response for `/get-orderbook` today — confirme
 | `OrderStatus` | string | Y | DB (`QUEUED`, future `SUBMITTING`) | **Not a new field — an existing field's value space grows.** This is the part that is *not* purely additive; see §2a. |
 | `AppOrderID` | string \| null | Y (nullable) | DB | Already nullable in the Dart model (`order_book_model.dart:47`: `final String? appOrderId`) — a `null` value here does not crash parsing on any app version, confirmed by reading the model. |
 | `isLocallyQueued` *(proposed, new, additive)* | boolean | N, defaults absent/false | derived, not stored | Purely additive top-level field on each order object — lets a *new* app build distinguish a locally-queued row from a live Symphony row without string-matching `OrderStatus`, without requiring it. Old app versions never read it; nothing breaks if it's absent. |
+| `requestUuid` *(proposed, new, additive — added per frontend contract review, `api-contract-changes.md`)* | string | Y, on **every** row | DB (`tk_orders.request_uuid`, already written at queue time by Flow 1, `order.repositories.ts:613`) | Sent on every row, not only `QUEUED` ones — a Pending/Executed row already has `AppOrderID` but gets `requestUuid` too, so Flow 3's cancel/modify can accept either identifier uniformly regardless of what `OrderStatus` the row is in. Purely additive; old app versions never read it. |
 
 **§2a — this is not fully additive, and needs a compatibility call**: `OrderStatus` is an existing field whose value space is growing (`"QUEUED"`, later `"SUBMITTING"`), not a new field being added. Traced the actual consumer, not assumed:
 - `OrderBookEntry.orderStatus` (`order_book_model.dart:63`) is an unconstrained nullable `String` — parsing a new string value here **does not crash or throw** on any app version. Confirmed by reading `OrderBookEntry.fromJson` (`order_book_model.dart:159`): `orderStatus: json['OrderStatus'] as String?` — a plain cast, no enum, no allow-list.
@@ -184,7 +185,8 @@ curl -X GET "https://stag-api.trackk.in/api/v1/order/get-orderbook?clientID=TF30
       "ExchangeSegment": "NSECM",
       "OrderStatus": "Filled",
       "IsAMO": false,
-      "...": "unchanged, existing live-order shape"
+      "requestUuid": "TKK-a1b2c3",
+      "...": "unchanged, existing live-order shape, plus requestUuid"
     },
     {
       "LoginID": "TF30117",
@@ -195,13 +197,14 @@ curl -X GET "https://stag-api.trackk.in/api/v1/order/get-orderbook?clientID=TF30
       "OrderStatus": "QUEUED",
       "IsAMO": true,
       "OrderGeneratedDateTime": null,
+      "requestUuid": "TKK-d4e5f6",
       "isLocallyQueued": true,
-      "...": "same field set as a live order, additive isLocallyQueued only"
+      "...": "same field set as a live order, additive requestUuid + isLocallyQueued only"
     }
   ],
   "pagination": { "total": 2, "page": 1, "limit": 2000, "total_pages": 1 }
 }
 ```
-HTTP `200` — existing envelope (`type/code/description/result/pagination`, `orderController.ts:1358`) unchanged; the only addition is the `isLocallyQueued` field on queued rows and the new `"QUEUED"` value appearing in the existing `OrderStatus` field (see §2a for why that second part is not risk-free).
+HTTP `200` — existing envelope (`type/code/description/result/pagination`, `orderController.ts:1358`) unchanged; the additions are `requestUuid` on every row (so Flow 3's cancel/modify can act on any row by `requestUuid`, not just queued ones — per frontend contract review), `isLocallyQueued` on queued rows, and the new `"QUEUED"` value appearing in the existing `OrderStatus` field (see §2a for why that last part is not risk-free).
 
 **Unchanged (no local pending rows, today's behavior):** identical to today's live response — no `isLocallyQueued` field appears anywhere, confirming the additive-field part of the contract doesn't affect the common case.
