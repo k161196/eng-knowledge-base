@@ -71,7 +71,7 @@ Responses:
 - Live-submission responses — unchanged existing Symphony pass-through
 
 **Contract finalized against frontend review (confirmed in `api-contract-changes.md`, same decision applies here) — minimal diff over today's shape, not a new wrapper:**
-- The queued (`202`) response keeps the exact same `payload.result` shape the app already parses (`{AppOrderID, OrderStatus}`), just with `AppOrderID: null` and `OrderStatus: "AMO_ORDER_QUEUED"` — the app's existing `data.result.AppOrderID`/`OrderStatus` read path needs no new branching.
+- The queued (`202`) response keeps the exact same `data.result` shape the app already parses (`{AppOrderID, OrderStatus}`), just with `AppOrderID: null` and `OrderStatus: "AMO_ORDER_QUEUED"` — the app's existing `data.result.AppOrderID`/`OrderStatus` read path needs no new branching.
 - `requestUuid` is added as a sibling field on `payload` (next to `result`, not inside it), and is sent on **every** order-entry response — live (regular hours, live AMO window) and queued alike — not only the queued path. Every order gets a `requestUuid` at request time regardless of outcome.
 - See §20 below for the corrected example bodies for all three outcomes.
 
@@ -329,7 +329,7 @@ curl -X POST https://stag-api.trackk.in/api/v1/order/order-entry \
 ```
 ```json
 {
-  "payload": {
+  "data": {
     "result": { "AppOrderID": null, "OrderStatus": "AMO_ORDER_QUEUED" },
     "instrumentType": "NSECM",
     "requestUuid": "TKK-a1b2c3"
@@ -339,7 +339,7 @@ curl -X POST https://stag-api.trackk.in/api/v1/order/order-entry \
   "message": "Your after-market order has been queued and will be sent to the exchange when the broker resumes storing AMOs."
 }
 ```
-HTTP `202`. **Corrected per frontend review (see `api-contract-changes.md`):** the earlier revision of this example showed `payload: { requestUuid }` only, with no `result` field at all — that was too divergent from today's shape and would have forced new app-side branching. The `payload.result` wrapper stays exactly as today, just with `AppOrderID: null` and the new `OrderStatus` value; `requestUuid` is an additive sibling.
+HTTP `202`. **Corrected per frontend review (see `api-contract-changes.md`):** the earlier revision of this example showed `payload: { requestUuid }` only, with no `result` field at all — that was too divergent from today's shape and would have forced new app-side branching. The `data.result` wrapper stays exactly as today, just with `AppOrderID: null` and the new `OrderStatus` value; `requestUuid` is an additive sibling.
 
 **Rejected — userID mismatch:**
 ```bash
@@ -348,13 +348,13 @@ curl -X POST https://stag-api.trackk.in/api/v1/order/order-entry \
   -d '{ "clientID": "TF30117", "userID": "someone-else", "...": "..." }'
 ```
 ```json
-{ "payload": null, "code": "VALIDATION_FAILED", "success": false, "message": "userID must match clientID" }
+{ "data": null, "code": "VALIDATION_FAILED", "success": false, "message": "userID must match clientID" }
 ```
 HTTP `400`.
 
-**Live submission (market open, or live AMO window with Symphony reachable — both unchanged from today, `isAMO` omitted/`false`/`true`):** same Symphony pass-through as today (`payload.result.AppOrderID`/`OrderStatus` unchanged), with one addition confirmed by frontend review: `requestUuid` is now sent here too, as a sibling on `payload`, same as the queued case above — not only on the queued path:
+**Live submission (market open, or live AMO window with Symphony reachable — both unchanged from today, `isAMO` omitted/`false`/`true`):** same Symphony pass-through as today (`data.result.AppOrderID`/`OrderStatus` unchanged), with one addition confirmed by frontend review: `requestUuid` is now sent here too, as a sibling on `payload`, same as the queued case above — not only on the queued path:
 ```json
-{ "payload": { "result": { "AppOrderID": "1100000012345678", "OrderStatus": "PLACED" }, "instrumentType": "NSECM", "requestUuid": "TKK-a1b2c3" }, "code": "SUCCESS", "success": true, "message": "Order placed." }
+{ "data": { "result": { "AppOrderID": "1100000012345678", "OrderStatus": "PLACED" }, "instrumentType": "NSECM", "requestUuid": "TKK-a1b2c3" }, "code": "SUCCESS", "success": true, "message": "Order placed." }
 ```
 HTTP `200`.
 

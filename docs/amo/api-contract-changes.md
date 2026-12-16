@@ -55,22 +55,24 @@ curl -X POST https://api.trackk.in/api/v1/order/order-entry \
 
 **This same request produces one of three distinct outcomes depending on when it lands — they are not three versions of the same shape, keep them separate:**
 
-**(a) Regular market hours — same `payload.result` shape as today; `requestUuid` and `message` are new additive siblings (every order gets a `requestUuid` at request time regardless of outcome, so it's sent here too, not just on the queued path):**
+**Naming correction, confirmed against real code (`src/utilities/api-response.ts`, `ApiResponse.result`) — every example below uses `data` as the outer wrapper key, matching the app's existing parser exactly. An earlier draft of this doc used `payload` throughout, which does not match what the app actually receives or reads — that was a bug in this doc, not a proposed rename. `ApiResponse.result(res, data, status, code, success, message)` always serializes to `res.json({ data, success, code, message })`, confirmed at every call site below.**
+
+**(a) Regular market hours — same `data.result` shape as today; `requestUuid` and `message` are new additive siblings (every order gets a `requestUuid` at request time regardless of outcome, so it's sent here too, not just on the queued path):**
 ```json
-{ "payload": { "result": { "AppOrderID": "1100000012345678", "OrderStatus": "PLACED" }, "instrumentType": "NSECM", "requestUuid": "TKK-a1b2c3" }, "code": "SUCCESS", "success": true, "message": "Order placed." }
+{ "data": { "result": { "AppOrderID": "1100000012345678", "OrderStatus": "PLACED" }, "instrumentType": "NSECM", "requestUuid": "TKK-a1b2c3" }, "code": "SUCCESS", "success": true, "message": "Order placed." }
 ```
-HTTP `200`.
+HTTP `200`. Confirmed at `orderController.ts:686`: `apiResponse.result(res, { result: data?.result, instrumentType }, ...)`.
 
 **(b) Live AMO window, Symphony reachable (today 15:40 → next-day 08:58) — same addition. The broker is called inline, right now, same as always — `appOrderID` is still returned, `requestUuid` is additionally sent alongside it:**
 ```json
-{ "payload": { "result": { "AppOrderID": "1100000012345678", "OrderStatus": "PLACED" }, "instrumentType": "NSECM", "requestUuid": "TKK-a1b2c3" }, "code": "SUCCESS", "success": true, "message": "Order placed." }
+{ "data": { "result": { "AppOrderID": "1100000012345678", "OrderStatus": "PLACED" }, "instrumentType": "NSECM", "requestUuid": "TKK-a1b2c3" }, "code": "SUCCESS", "success": true, "message": "Order placed." }
 ```
 HTTP `200`. Same shape as (a) — the app does not need to branch on this case at all.
 
-**(c) `AMO_BATCH_GAP` (today 15:30–15:40) — the new, third case. No inline Symphony call happens at all; the order is queued for the scheduler to submit later, so there is no broker order id yet. Minimal diff from (a)/(b): same `payload.result` shape stays, just with `AppOrderID:null` and a new `OrderStatus`, plus `requestUuid`/`fundCheck`/`priceBandWarning` added as siblings — the app's existing `data.result.AppOrderID`/`OrderStatus` read path keeps working unmodified:**
+**(c) `AMO_BATCH_GAP` (today 15:30–15:40) — the new, third case. No inline Symphony call happens at all; the order is queued for the scheduler to submit later, so there is no broker order id yet. Minimal diff from (a)/(b): same `data.result` shape stays, just with `AppOrderID:null` and a new `OrderStatus`, plus `requestUuid`/`fundCheck`/`priceBandWarning` added as siblings — the app's existing `data.result.AppOrderID`/`OrderStatus` read path keeps working unmodified. Confirmed at `orderController.ts:612`: `apiResponse.result(res, { requestUuid }, ...)` is today's actual queued call — this flow extends that same `data` object with `result`/`fundCheck`/`priceBandWarning`:**
 ```json
 {
-  "payload": {
+  "data": {
     "result": { "AppOrderID": null, "OrderStatus": "AMO_ORDER_QUEUED" },
     "instrumentType": "NSECM",
     "requestUuid": "TKK-a1b2c3",
@@ -109,10 +111,10 @@ Both are **optional, additive, non-blocking** — the order queues regardless of
 
 | Field | Status |
 |---|---|
-| Case (c) `payload.result` | **EXISTING shape, new values** — same `{AppOrderID, OrderStatus}` fields as (a)/(b), just `AppOrderID:null` and a new `OrderStatus` value. Deliberately kept so the app's existing parser doesn't need new branching. |
+| Case (c) `data.result` | **EXISTING shape, new values** — same `{AppOrderID, OrderStatus}` fields as (a)/(b), just `AppOrderID:null` and a new `OrderStatus` value. Deliberately kept so the app's existing parser doesn't need new branching. |
 | `code: "AMO_ORDER_QUEUED"` | **NEW** — shipped, Flow 1. |
-| `requestUuid` on `payload` | **NEW, additive only, present in all three cases (a)/(b)/(c)** — shipped, Flow 1. Every order gets a `requestUuid` at request time regardless of outcome, so it's sent even when `AppOrderID` is already present. |
-| `fundCheck`, `priceBandWarning` siblings on `payload` | **NEW, additive only, case (c) only** — added next to `result`, not replacing it. |
+| `requestUuid` on `data` | **NEW, additive only, present in all three cases (a)/(b)/(c)** — shipped, Flow 1. Every order gets a `requestUuid` at request time regardless of outcome, so it's sent even when `AppOrderID` is already present. |
+| `fundCheck`, `priceBandWarning` siblings on `data` | **NEW, additive only, case (c) only** — added next to `result`, not replacing it. |
 | `fundCheck` object | **NEW** — proposed, Flow 6. Not built yet. |
 | `priceBandWarning` object | **NEW** — proposed, Flow 10 §1a. Not built yet. |
 | Everything else in the request body | **EXISTING** — unchanged, same contract as today's order-entry. |
@@ -203,38 +205,48 @@ Proposed, Flow 9. **Request is almost entirely existing** — only `isAMO` per l
 
 **A single basket-order-entry call is always homogeneous — fully live, or fully queued. There is no mixed per-leg response in one call** (Flow 9 §1a/§2: a queued response can't reuse the live shape since it never has broker results, so the two never mix).
 
-**(a) All legs live — today's existing fields unchanged; `requestUuid` added per leg even though `appOrderID` is already present, same reasoning as the single-order case above:**
+**(a) All legs live — today's existing fields unchanged; `requestUuid` added per leg even though `appOrderID` is already present, same reasoning as the single-order case above. Wrapped in the real `data` envelope, confirmed at `orderController.ts:792`: `apiResponse.result(res, { orders: items, successCount, failureCount }, ..., buildBasketSummaryMessage(...))`:**
 ```json
 {
-  "orders": [
-    { "error": false, "appOrderID": "1100000012345678", "requestUuid": "TKK-leg1", "exchangeSegment": "NSECM", "exchangeInstrumentID": 2885, "orderSide": "BUY", "message": "Order placed" },
-    { "error": false, "appOrderID": "1100000012345679", "requestUuid": "TKK-leg2", "exchangeSegment": "NSECM", "exchangeInstrumentID": 3456, "orderSide": "SELL", "message": "Order placed" }
-  ],
-  "successCount": 2,
-  "failureCount": 0
+  "data": {
+    "orders": [
+      { "error": false, "appOrderID": "1100000012345678", "requestUuid": "TKK-leg1", "exchangeSegment": "NSECM", "exchangeInstrumentID": 2885, "orderSide": "BUY", "message": "Order placed" },
+      { "error": false, "appOrderID": "1100000012345679", "requestUuid": "TKK-leg2", "exchangeSegment": "NSECM", "exchangeInstrumentID": 3456, "orderSide": "SELL", "message": "Order placed" }
+    ],
+    "successCount": 2,
+    "failureCount": 0
+  },
+  "success": true,
+  "code": "SUCCESS",
+  "message": "2 orders placed successfully"
 }
 ```
-This is the real shape today (`{orders, successCount, failureCount}`, per-item `{error, appOrderID, exchangeSegment, exchangeInstrumentID, orderSide, message}`) — not `success`/`orderCount` as an earlier draft of this doc incorrectly showed. `requestUuid` is the one new addition, sent on every leg regardless of outcome.
+This is the real shape today (`data: {orders, successCount, failureCount}`, per-item `{error, appOrderID, exchangeSegment, exchangeInstrumentID, orderSide, message}`) — not `success`/`orderCount` as an earlier draft of this doc incorrectly showed, and not a bare top-level object either (an earlier draft also omitted the real `data` wrapper). `requestUuid` is the one new addition, sent on every leg regardless of outcome.
 
-**(b) All legs queued, only when every leg in the call is `isAMO:true` during `AMO_BATCH_GAP` — same top-level shape as (a), minimal addition, no new wrapper:**
+**(b) All legs queued, only when every leg in the call is `isAMO:true` during `AMO_BATCH_GAP` — same envelope and inner shape as (a), minimal addition, no new wrapper:**
 ```json
 {
-  "orders": [
-    { "error": false, "appOrderID": null, "requestUuid": "TKK-leg1", "exchangeSegment": "NSECM", "exchangeInstrumentID": 2885, "orderSide": "BUY", "message": "Order queued" },
-    { "error": false, "appOrderID": null, "requestUuid": "TKK-leg2", "exchangeSegment": "NSECM", "exchangeInstrumentID": 3456, "orderSide": "SELL", "message": "Order queued" }
-  ],
-  "successCount": 2,
-  "failureCount": 0,
-  "basketGroupId": "bg-9f21"
+  "data": {
+    "orders": [
+      { "error": false, "appOrderID": null, "requestUuid": "TKK-leg1", "exchangeSegment": "NSECM", "exchangeInstrumentID": 2885, "orderSide": "BUY", "message": "Order queued" },
+      { "error": false, "appOrderID": null, "requestUuid": "TKK-leg2", "exchangeSegment": "NSECM", "exchangeInstrumentID": 3456, "orderSide": "SELL", "message": "Order queued" }
+    ],
+    "successCount": 2,
+    "failureCount": 0,
+    "basketGroupId": "bg-9f21"
+  },
+  "success": true,
+  "code": "SUCCESS",
+  "message": "2 orders queued successfully"
 }
 ```
-Same `orders`/`successCount`/`failureCount` fields as (a); the only additions are `requestUuid` per leg (`appOrderID` stays present but `null`, same pattern as the single-order case above) and one new top-level `basketGroupId` field.
+Same `data.orders`/`successCount`/`failureCount` fields as (a); the only additions are `requestUuid` per leg (`appOrderID` stays present but `null`, same pattern as the single-order case above) and one new field, `basketGroupId`, inside `data`.
 
 | Field | Status |
 |---|---|
 | `isAMO` per leg (request) | **NEW** — proposed, Flow 9. The field exists elsewhere; this flow is what makes it honored per-leg in a basket. |
-| Response (a), `{orders, successCount, failureCount}` | **EXISTING** — unchanged, zero new fields; this is what the live response looks like today. |
-| Response (b), same `{orders, successCount, failureCount}` + `requestUuid` per leg + `basketGroupId` | **NEW fields only, same shape** — proposed, Flow 9. No new wrapper; the app's existing parser keeps reading `orders`/`successCount`/`failureCount` unchanged and only needs to additionally read `requestUuid`/`basketGroupId` when present. |
+| Response (a), `data: {orders, successCount, failureCount}` | **EXISTING** — unchanged, zero new fields; this is what the live response looks like today. |
+| Response (b), same `data: {orders, successCount, failureCount}` + `requestUuid` per leg + `basketGroupId` | **NEW fields only, same shape** — proposed, Flow 9. No new wrapper; the app's existing parser keeps reading `data.orders`/`successCount`/`failureCount` unchanged and only needs to additionally read `requestUuid`/`basketGroupId` when present. |
 | `x-request-id` header | **EXISTING** — already wired (`orderIdempotencyGuard`), dedupes retries for 60s. Already sent by the app today — no change needed, just keep sending a fresh uuid per real attempt. |
 
 ---
@@ -305,14 +317,16 @@ curl "https://api.trackk.in/api/v1/order/get-orderbook?clientID=TF30117" \
   -H "Authorization: Bearer <jwt>"
 ```
 
-Same fields, same shape as today — the only change is two new values a field can now hold, plus one new field. `requestUuid` is sent on **every** row, Scheduled or not — not only when `appOrderID` is still null:
+**Field-name correction, confirmed against real code (`orderController.ts:1358`):** this endpoint does **not** use the `data` envelope at all — `getOrders` hand-builds its own response, bypassing `ApiResponse.result` entirely: `res.json({ type: "success", code: "s-orders-0001", description: "...", result: result.orders, pagination: ... })`. The array of orders is under **`result`**, not `orders` and not `data` — an earlier draft of this doc showed a bare `{orders: [...]}` shape, which was wrong on both the wrapper and the field name.
+
+Same per-row fields, same shape as today — the only change is two new values a field can now hold, plus one new field. `requestUuid` is sent on **every** row, Scheduled or not — not only when `appOrderID` is still null:
 
 ```diff
- { "orders": [
+ { "type": "success", "code": "s-orders-0001", "description": "Success order book", "result": [
 -  { "appOrderID": "1100...", "order_status": "PLACED", "symbol": "VODAFONE IDEA", "qty": 50 }
 +  { "appOrderID": "1100...", "requestUuid": "TKK-a1b2c3", "order_status": "PLACED", "symbol": "VODAFONE IDEA", "qty": 50 }
 +  { "appOrderID": null, "requestUuid": "TKK-a1b2c3", "order_status": "QUEUED", "symbol": "VODAFONE IDEA", "qty": 50 }
- ] }
+ ], "pagination": { "...": "unchanged" } }
 ```
 
 | Field | Status |
@@ -356,19 +370,21 @@ curl -X DELETE "https://api.trackk.in/api/v1/order/cancel-order?appOrderID=11000
   -H "Authorization: Bearer <jwt>"
 ```
 
+All three wrapped in the real `data` envelope (`orderController.ts:1138`: `apiResponse.result(res, data, ...)` — same helper, same `{data, success, code, message}` shape as every other endpoint on this page):
+
 ```json
 // 200 — cancelled before ever reaching the broker, resolved DB-only. Code name per Flow 3 §2's actual design.
-{ "code": "ORDER_CANCELLED_QUEUED", "requestUuid": "TKK-a1b2c3" }
+{ "data": { "requestUuid": "TKK-a1b2c3" }, "success": true, "code": "ORDER_CANCELLED_QUEUED", "message": "Your queued after-market order has been cancelled and will not be sent to the exchange." }
 ```
 
 ```json
 // 409 — NEW code, proposed Flow 2/3 (reserved for the SUBMITTING mutex window). Doesn't exist today at all.
-{ "code": "ORDER_SUBMITTING", "message": "This order is being sent to the exchange right now and can no longer be cancelled." }
+{ "data": null, "success": false, "code": "ORDER_SUBMITTING", "message": "This order is being sent to the exchange right now and can no longer be cancelled." }
 ```
 
 ```json
 // 400 — NEW, proposed Flow 3. Returned before any Symphony call, unlike today's post-hoc terminal check.
-{ "code": "ORDER_ALREADY_TERMINAL", "message": "This order has already been cancelled, rejected or filled." }
+{ "data": null, "success": false, "code": "ORDER_ALREADY_TERMINAL", "message": "This order has already been cancelled, rejected or filled." }
 ```
 
 Same `requestUuid`/`appOrderID` choice applies to modify — a queued order must be modifiable by `requestUuid` too, since it has no `appOrderID` yet:
@@ -387,8 +403,9 @@ curl -X PUT https://api.trackk.in/api/v1/order/modify-order \
   -d '{ "appOrderID": "1100000012345678", "limitPrice": 1420, "orderQuantity": 50 }'
 ```
 ```json
-// 200 — same new-code pattern as cancel above, per Flow 3 §2.
-{ "code": "ORDER_MODIFIED_QUEUED" }
+// 200 — same new-code pattern as cancel above, per Flow 3 §2. Wrapped in the real data envelope,
+// confirmed at orderController.ts:1053: apiResponse.result(res, { message, appOrderID }, ...).
+{ "data": { "requestUuid": "TKK-a1b2c3" }, "success": true, "code": "ORDER_MODIFIED_QUEUED", "message": "Your queued after-market order has been updated." }
 ```
 
 | Field | Status |
@@ -425,11 +442,19 @@ curl https://api.trackk.in/api/v1/user/getBalance \
   -H "Authorization: Bearer <jwt>"
 ```
 
-Additive to the existing response — surfaces funds reserved by all of this client's currently-Scheduled AMO orders (Figma "Held for an order" / "Available Balance" UI):
+Additive to the existing response — surfaces funds reserved by all of this client's currently-Scheduled AMO orders (Figma "Held for an order" / "Available Balance" UI). Wrapped in the real `data` envelope, confirmed at `userController.ts` (`getBalance`): `apiResponse.result(res, responseData, ...)`:
 
 ```diff
--{ "balance": 20000.0 }
-+{ "balance": 20000.0, "availableBalance": 15000.0, "heldForOrders": 5000.0 }
+ {
+   "data": {
+-    "balance": 20000.0
++    "balance": 20000.0,
++    "availableBalance": 15000.0,
++    "heldForOrders": 5000.0
+   },
+   "success": true,
+   "code": "SUCCESS"
+ }
 ```
 
 | Field | Status |
@@ -454,15 +479,16 @@ Additive to the existing response — surfaces funds reserved by all of this cli
 
 | Field / status | Call | New or existing? | Flow | Built? |
 |---|---|---|---|---|
+| `data` as the outer envelope key, on every endpoint except `market/session` and `get-orderbook` (which use `result`, not `data`) | all | **EXISTING** — zero change. Confirmed via `src/utilities/api-response.ts`. An earlier draft of this doc used `payload` throughout; corrected to match reality. | — | already live |
 | Case (c) `202 AMO_ORDER_QUEUED` + `requestUuid` | order-entry | **NEW** response shape, only for the `AMO_BATCH_GAP` case (endpoint itself existing) | 1 | shipped |
 | Cases (a)/(b) regular-hours and live-AMO-window responses | order-entry | **EXISTING** — zero change, `appOrderID` still returned | — | already live |
 | `amo{}` block | market/session | **NEW** object (endpoint itself existing) | 1 | shipped |
 | `fundCheck` | order-entry | **NEW** object, present whenever its flag is on | 6 | proposed |
 | `priceBandWarning` | order-entry | **NEW** object, present only when price is out of band | 10 | proposed |
 | `availableBalance` / `heldForOrders` | wallet balance | **NEW** fields (`balance` field existing) | 6 | proposed |
-`SYMBOL_BANNED`, `SYMPHONY_404_AMBIGUOUS_ESCALATED`, full rejection-copy catalog | orderbook read (async, release-time) | **EXISTING catalog**, 2 codes **NEW** for AMO release-time rejection — no synchronous order-entry rejection exists | 10 | mixed |
-| Basket response (a) `{orders, successCount, failureCount}` | basket-order | **EXISTING** — zero change | — | already live |
-| Basket response (b), same shape + `requestUuid` per leg + `basketGroupId` | basket-order | **NEW fields only, same shape, homogeneous-only** | 9 | proposed |
+| `SYMBOL_BANNED`, `SYMPHONY_404_AMBIGUOUS_ESCALATED`, full rejection-copy catalog | orderbook read (async, release-time) | **EXISTING catalog**, 2 codes **NEW** for AMO release-time rejection — no synchronous order-entry rejection exists | 10 | mixed |
+| Basket response (a) `data: {orders, successCount, failureCount}` | basket-order | **EXISTING** — zero change | — | already live |
+| Basket response (b), same `data` shape + `requestUuid` per leg + `basketGroupId` | basket-order | **NEW fields only, same shape, homogeneous-only** | 9 | proposed |
 | `isAMO` per leg (request) | basket-order | **NEW** per-leg use of an existing field | 9 | proposed |
 | `AMO_PRE_OPEN_FREEZE` state, `MARKET_DATA_UNAVAILABLE` handling | market/session | **NEW** values on existing `today`/`amo` fields | 5 | proposed |
 | `requestUuid` as cancel/modify identifier, `409 ORDER_SUBMITTING` | cancel/modify | **NEW** (`appOrderID` path stays existing/unchanged) | 3 | proposed |

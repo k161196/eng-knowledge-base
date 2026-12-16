@@ -86,14 +86,14 @@ interface BasketOrderResultItem {         // unchanged existing per-item shape
   orderSide: string;
   message: string;
 }
-interface BasketOrderResponse {           // unchanged existing top-level shape
+interface BasketOrderResponse {           // unchanged existing shape of the `data` field (orderController.ts:792: apiResponse.result(res, { orders, successCount, failureCount }, ...))
   orders: BasketOrderResultItem[];
   successCount: number;
   failureCount: number;
   basketGroupId?: string;                 // NEW — only present when this call queued (every leg isAMO:true, AMO_BATCH_GAP); same CSPRNG shape as requestUuid (newRequestUUID(), orderController.ts:364), one per basket
 }
 ```
-`200 { orders, successCount, failureCount, basketGroupId }` — same status code and top-level shape as today's live response (no new `code`/`payload` wrapper). The app's existing `orders`/`successCount`/`failureCount` read path needs no new branching; it only needs to additionally read `requestUuid` (always) and `basketGroupId` (when present, to know the call queued).
+`200 { data: { orders, successCount, failureCount, basketGroupId }, success, code, message }` — same status code, same `data`-wrapped envelope (`ApiResponse.result`, confirmed `src/utilities/api-response.ts`), and same inner shape as today's live response. The app's existing `data.orders`/`successCount`/`failureCount` read path needs no new branching; it only needs to additionally read `requestUuid` (always) and `basketGroupId` (when present, to know the call queued).
 
 ### Response — per-leg queued/live visibility on reads (requirement 3, read side)
 
@@ -278,17 +278,21 @@ curl -X POST https://stag-api.trackk.in/api/v1/order/basket-order \
     ]
   }'
 ```
-Expected, if run at e.g. 15:33 IST (inside the AMO_BATCH_GAP window) — corrected per frontend review to the minimal-diff shape (§2):
+Expected, if run at e.g. 15:33 IST (inside the AMO_BATCH_GAP window) — corrected per frontend review to the minimal-diff shape (§2), wrapped in the real `data` envelope (`ApiResponse.result`, not a bare top-level object):
 ```json
 {
-  "orders": [
-    { "error": false, "appOrderID": null, "requestUuid": "TKK...A", "exchangeSegment": "NSECM", "exchangeInstrumentID": 2885, "orderSide": "BUY", "message": "Order queued" },
-    { "error": false, "appOrderID": null, "requestUuid": "TKK...B", "exchangeSegment": "NSECM", "exchangeInstrumentID": 1660, "orderSide": "BUY", "message": "Order queued" },
-    { "error": false, "appOrderID": null, "requestUuid": "TKK...C", "exchangeSegment": "NSECM", "exchangeInstrumentID": 11536, "orderSide": "BUY", "message": "Order queued" }
-  ],
-  "successCount": 3,
-  "failureCount": 0,
-  "basketGroupId": "TKK..."
+  "data": {
+    "orders": [
+      { "error": false, "appOrderID": null, "requestUuid": "TKK...A", "exchangeSegment": "NSECM", "exchangeInstrumentID": 2885, "orderSide": "BUY", "message": "Order queued" },
+      { "error": false, "appOrderID": null, "requestUuid": "TKK...B", "exchangeSegment": "NSECM", "exchangeInstrumentID": 1660, "orderSide": "BUY", "message": "Order queued" },
+      { "error": false, "appOrderID": null, "requestUuid": "TKK...C", "exchangeSegment": "NSECM", "exchangeInstrumentID": 11536, "orderSide": "BUY", "message": "Order queued" }
+    ],
+    "successCount": 3,
+    "failureCount": 0,
+    "basketGroupId": "TKK..."
+  },
+  "success": true,
+  "code": "SUCCESS"
 }
 ```
 HTTP `202`. Follow-up: cancel all three via flow 3's existing single-leg cancel, one call per `requestUuid`/row (§1a's "basket cancel = N individual cancels" reuse).

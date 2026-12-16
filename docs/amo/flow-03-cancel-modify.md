@@ -61,7 +61,7 @@ No Joi schema exists today (`orderController.ts:1077-1079` hand-checks `appOrder
 | requestUuid | string | **conditional, new** | client | required unless `appOrderID` is present; exactly one of the two must be sent — `.xor('appOrderID', 'requestUuid')` |
 | tradeType | string | N | client | enum: amount-first, classic, quick_trade, ladder (unchanged, `:1084-1087`) |
 
-`requestUuid` is not invented out of nothing — `tk_orders.request_uuid` is already written at queue time (`order.repositories.ts:613`) and already returned to the client in the 202 response body (Flow 1 §20: `{"payload": {"requestUuid": "TKK..."}}`). This flow's job is making it *readable back* for an order the client didn't just place — see §17.
+`requestUuid` is not invented out of nothing — `tk_orders.request_uuid` is already written at queue time (`order.repositories.ts:613`) and already returned to the client in the 202 response body (Flow 1 §20: `{"data": {"requestUuid": "TKK..."}}`). This flow's job is making it *readable back* for an order the client didn't just place — see §17.
 
 ### 2b. Modify — `PUT /api/v1/order/modify-order`
 
@@ -242,7 +242,7 @@ curl -X DELETE "https://stag-api.trackk.in/api/v1/order/cancel-order?clientID=TF
 ```
 ```json
 {
-  "payload": { "requestUuid": "TKK-abc123", "message": "Order cancelled" },
+  "data": { "requestUuid": "TKK-abc123", "message": "Order cancelled" },
   "code": "ORDER_CANCELLED_QUEUED",
   "success": true,
   "message": "Your queued after-market order has been cancelled and will not be sent to the exchange."
@@ -263,7 +263,7 @@ curl -X DELETE "https://stag-api.trackk.in/api/v1/order/cancel-order?clientID=TF
   -H "Authorization: Bearer <jwt>"
 ```
 ```json
-{ "payload": null, "code": "ORDER_ALREADY_TERMINAL", "success": false, "message": "This order has already been filled, cancelled or rejected." }
+{ "data": null, "code": "ORDER_ALREADY_TERMINAL", "success": false, "message": "This order has already been filled, cancelled or rejected." }
 ```
 HTTP `400`.
 
@@ -284,7 +284,7 @@ curl -X PUT https://stag-api.trackk.in/api/v1/order/modify-order \
   }'
 ```
 ```json
-{ "payload": { "message": "Order modified successfully", "requestUuid": "TKK-abc123" }, "code": "ORDER_MODIFIED_QUEUED", "success": true }
+{ "data": { "message": "Order modified successfully", "requestUuid": "TKK-abc123" }, "code": "ORDER_MODIFIED_QUEUED", "success": true }
 ```
 HTTP `200`.
 

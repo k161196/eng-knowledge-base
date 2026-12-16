@@ -94,7 +94,7 @@ No change to `tk_orders_logs` schema; `estimated_fund_requirement` is not mirror
 | TC13 | Known limitation — false negative (not a bug, documented) | balance sufficient at queue time, user withdraws funds same night before release | queue-time response is `"SUFFICIENT"`; the real Symphony rejection only happens at release — this flow does not and cannot catch it | unit (documents the property, doesn't "fix" it) |
 | TC14 | Known limitation — double counting both ways not reserved (not a bug, documented) | two orders, each individually affordable, not both together, queued back-to-back | **both** show `"SUFFICIENT"` or borderline-fine at their own queue time if queued in parallel/near-simultaneously before either's `estimated_fund_requirement` is visible to the other's sum query — only one can actually fill at release; this is the accepted non-reserving property, asserted explicitly, not treated as a race to fix | unit/property |
 | TC15 | Controller: queue succeeds even when fund-check throws unexpectedly | fund-check module throws (not just a caught Symphony error) | order still queues (`createQueuedAmoOrder` and the response are not inside the same try/catch as the fund-check), `fundCheck` omitted or `UNKNOWN`, no `5xx` | integration |
-| TC16 | Controller: response shape, flag on | queue during `AMO_BATCH_GAP`, feature flag on | `202`, `payload.fundCheck` present with one of the three `status` values | integration |
+| TC16 | Controller: response shape, flag on | queue during `AMO_BATCH_GAP`, feature flag on | `202`, `data.fundCheck` present with one of the three `status` values | integration |
 | TC17 | Controller: response shape, flag off | same request, flag off | `202`, `payload` is exactly Flow 1's `{requestUuid}` shape — `fundCheck` key absent, not `undefined`-valued | integration |
 | TC18 | `userService.getBalance` called with `userId`, not `clientID` | queue request where `userID`/`clientID` happen to differ in a test double | fund-check calls `getBalance(tokenUserId)` — the app user id — not `trustedOrderRequest.clientID` | unit (regression test for the subtle argument-order bug this flow is prone to — `getBalance` resolves `clientID` internally, passing a `clientID` in by mistake would silently look up the wrong/no user) |
 | TC19 | Live: queue a minimum-size AMO order during a real `AMO_BATCH_GAP`, Firoz's account | 1-share order | `fundCheck.status` reflects the account's real current balance | live — not yet run |
@@ -152,7 +152,7 @@ N/A for this flow, same reasoning as Flow 1's §11: no concurrent state machine 
 Same constraint as Flow 1's §12 — no sandbox, live server only:
 - Use Firoz's test account, minimum size (1 share / smallest lot).
 - Queue during an actual `AMO_BATCH_GAP` window (15:30-15:40ish IST, per Flow 1's corrected timings table — or 15:26-15:30 if the still-open `AMO_START_TIME` correction from Flow 1 lands first).
-- Inspect the `202` response's `payload.fundCheck` for a plausible `status`/`available`/`estimatedRequired`, cross-checked against the account's known real balance.
+- Inspect the `202` response's `data.fundCheck` for a plausible `status`/`available`/`estimatedRequired`, cross-checked against the account's known real balance.
 - Cancel the resulting `QUEUED` row immediately after inspection (same pattern as Flow 1's TC18 and the Flow 8 GTT live test).
 - Reuses Flow 1's `scripts/get-test-token.ts --phone <n>` token-gen design (§12 there) — no new auth tooling needed for this flow.
 
@@ -205,7 +205,7 @@ curl -X POST https://stag-api.trackk.in/api/v1/order/order-entry \
 ```
 ```json
 {
-  "payload": {
+  "data": {
     "result": { "AppOrderID": null, "OrderStatus": "AMO_ORDER_QUEUED" },
     "instrumentType": "NSECM",
     "requestUuid": "TKK-a1b2c3",
@@ -223,12 +223,12 @@ curl -X POST https://stag-api.trackk.in/api/v1/order/order-entry \
   "message": "Your after-market order has been queued and will be sent to the exchange when the broker resumes storing AMOs."
 }
 ```
-HTTP `202`. Order is queued regardless of `status`. **Shape corrected per frontend review (`api-contract-changes.md`):** `payload.result` keeps the same `{AppOrderID, OrderStatus}` fields the app already parses (`AppOrderID:null` for a queued order), `requestUuid`/`fundCheck` are additive siblings — not a replacement wrapper.
+HTTP `202`. Order is queued regardless of `status`. **Shape corrected per frontend review (`api-contract-changes.md`):** `data.result` keeps the same `{AppOrderID, OrderStatus}` fields the app already parses (`AppOrderID:null` for a queued order), `requestUuid`/`fundCheck` are additive siblings — not a replacement wrapper.
 
 **Same request, funds look sufficient:**
 ```json
 {
-  "payload": {
+  "data": {
     "result": { "AppOrderID": null, "OrderStatus": "AMO_ORDER_QUEUED" },
     "instrumentType": "NSECM",
     "requestUuid": "TKK-d4e5f6",
@@ -243,7 +243,7 @@ HTTP `202`.
 
 **Same request, fund-check flag off (Flow 1 behavior, unchanged):**
 ```json
-{ "payload": { "result": { "AppOrderID": null, "OrderStatus": "AMO_ORDER_QUEUED" }, "instrumentType": "NSECM", "requestUuid": "TKK-g7h8i9" }, "code": "AMO_ORDER_QUEUED", "success": true, "message": "Your after-market order has been queued and will be sent to the exchange when the broker resumes storing AMOs." }
+{ "data": { "result": { "AppOrderID": null, "OrderStatus": "AMO_ORDER_QUEUED" }, "instrumentType": "NSECM", "requestUuid": "TKK-g7h8i9" }, "code": "AMO_ORDER_QUEUED", "success": true, "message": "Your after-market order has been queued and will be sent to the exchange when the broker resumes storing AMOs." }
 ```
 HTTP `202`. `fundCheck` key is entirely absent (not `null`) when the flag is off.
 
