@@ -4,6 +4,8 @@ Epic: **ENG-846**. One flow, start to finish, with the exact request/response bo
 
 All real routes below were verified directly against `tk_frontend_trading_api` route files, not assumed.
 
+**Status: iterating, not yet approved.** Only this doc is being changed right now — flow docs (`flow-01`–`flow-10`) are not being updated to match until this contract is confirmed.
+
 ```mermaid
 sequenceDiagram
     participant App
@@ -65,10 +67,12 @@ HTTP `200`.
 ```
 HTTP `200`. Same shape as (a) — the app does not need to branch on this case at all.
 
-**(c) `AMO_BATCH_GAP` (today 15:30–15:40) — the new, third case. No inline Symphony call happens at all; the order is queued for the scheduler to submit later, so there is no broker order id yet:**
+**(c) `AMO_BATCH_GAP` (today 15:30–15:40) — the new, third case. No inline Symphony call happens at all; the order is queued for the scheduler to submit later, so there is no broker order id yet. Minimal diff from (a)/(b): same `payload.result` shape stays, just with `AppOrderID:null` and a new `OrderStatus`, plus `requestUuid`/`fundCheck`/`priceBandWarning` added as siblings — the app's existing `data.result.AppOrderID`/`OrderStatus` read path keeps working unmodified:**
 ```json
 {
   "payload": {
+    "result": { "AppOrderID": null, "OrderStatus": "AMO_ORDER_QUEUED" },
+    "instrumentType": "NSECM",
     "requestUuid": "TKK-a1b2c3",
     "fundCheck": {
       "status": "LIKELY_INSUFFICIENT",
@@ -105,9 +109,9 @@ Both are **optional, additive, non-blocking** — the order queues regardless of
 
 | Field | Status |
 |---|---|
-| Case (c) response shape as a whole | **NEW** — shipped, Flow 1. Cases (a)/(b) are byte-for-byte today's existing response. |
+| Case (c) `payload.result` | **EXISTING shape, new values** — same `{AppOrderID, OrderStatus}` fields as (a)/(b), just `AppOrderID:null` and a new `OrderStatus` value. Deliberately kept so the app's existing parser doesn't need new branching. |
 | `code: "AMO_ORDER_QUEUED"` | **NEW** — shipped, Flow 1. |
-| `requestUuid` | **NEW** — shipped, Flow 1. Only appears in case (c); cases (a)/(b) keep returning `AppOrderID` exactly as today. |
+| `requestUuid`, `fundCheck`, `priceBandWarning` siblings on `payload` | **NEW, additive only** — shipped, Flow 1. Added next to `result`, not replacing it. |
 | `fundCheck` object | **NEW** — proposed, Flow 6. Not built yet. |
 | `priceBandWarning` object | **NEW** — proposed, Flow 10 §1a. Not built yet. |
 | Everything else in the request body | **EXISTING** — unchanged, same contract as today's order-entry. |
@@ -209,26 +213,25 @@ Proposed, Flow 9. **Request is almost entirely existing** — only `isAMO` per l
 ```
 This is the real shape today (`{orders, successCount, failureCount}`, per-item `{error, appOrderID, exchangeSegment, exchangeInstrumentID, orderSide, message}`) — not `success`/`orderCount` as an earlier draft of this doc incorrectly showed. Nothing here changes for this flow.
 
-**(b) All legs queued — new, separate response shape, only when every leg in the call is `isAMO:true` during `AMO_BATCH_GAP`:**
+**(b) All legs queued, only when every leg in the call is `isAMO:true` during `AMO_BATCH_GAP` — same top-level shape as (a), minimal addition, no new wrapper:**
 ```json
 {
-  "code": "BASKET_AMO_QUEUED",
-  "success": true,
-  "payload": {
-    "basketGroupId": "bg-9f21",
-    "orders": [
-      { "requestUuid": "TKK-leg1", "exchangeSegment": "NSECM", "exchangeInstrumentID": 2885, "orderSide": "BUY", "orderQuantity": 10, "status": "QUEUED" },
-      { "requestUuid": "TKK-leg2", "exchangeSegment": "NSECM", "exchangeInstrumentID": 3456, "orderSide": "SELL", "orderQuantity": 5, "status": "QUEUED" }
-    ]
-  }
+  "orders": [
+    { "error": false, "appOrderID": null, "requestUuid": "TKK-leg1", "exchangeSegment": "NSECM", "exchangeInstrumentID": 2885, "orderSide": "BUY", "message": "Order queued" },
+    { "error": false, "appOrderID": null, "requestUuid": "TKK-leg2", "exchangeSegment": "NSECM", "exchangeInstrumentID": 3456, "orderSide": "SELL", "message": "Order queued" }
+  ],
+  "successCount": 2,
+  "failureCount": 0,
+  "basketGroupId": "bg-9f21"
 }
 ```
+Same `orders`/`successCount`/`failureCount` fields as (a); the only additions are `requestUuid` per leg (`appOrderID` stays present but `null`, same pattern as the single-order case above) and one new top-level `basketGroupId` field.
 
 | Field | Status |
 |---|---|
 | `isAMO` per leg (request) | **NEW** — proposed, Flow 9. The field exists elsewhere; this flow is what makes it honored per-leg in a basket. |
 | Response (a), `{orders, successCount, failureCount}` | **EXISTING** — unchanged, zero new fields; this is what the live response looks like today. |
-| Response (b), `{code:"BASKET_AMO_QUEUED", success, payload:{basketGroupId, orders[]}}` | **NEW** — proposed, Flow 9. Full new shape, only returned when the whole call queues. Requires new parsing on the app's read side — today's parser only reads `orders`/`successCount`/`failureCount`. |
+| Response (b), same `{orders, successCount, failureCount}` + `requestUuid` per leg + `basketGroupId` | **NEW fields only, same shape** — proposed, Flow 9. No new wrapper; the app's existing parser keeps reading `orders`/`successCount`/`failureCount` unchanged and only needs to additionally read `requestUuid`/`basketGroupId` when present. |
 | `x-request-id` header | **EXISTING** — already wired (`orderIdempotencyGuard`), dedupes retries for 60s. Already sent by the app today — no change needed, just keep sending a fresh uuid per real attempt. |
 
 ---
@@ -430,7 +433,7 @@ Additive to the existing response — surfaces funds reserved by all of this cli
 | `availableBalance` / `heldForOrders` | wallet balance | **NEW** fields (`balance` field existing) | 6 | proposed |
 | `AMO_SYMBOL_INELIGIBLE`, `AMO_STOPPED`, full rejection-copy catalog | order-entry / orderbook read | **EXISTING catalog**, 2 codes **NEW** for pre-submission AMO rejection | 10 | mixed |
 | Basket response (a) `{orders, successCount, failureCount}` | basket-order | **EXISTING** — zero change | — | already live |
-| Basket response (b) `{code:"BASKET_AMO_QUEUED", success, payload}` | basket-order | **NEW** — separate, homogeneous-only shape | 9 | proposed |
+| Basket response (b), same shape + `requestUuid` per leg + `basketGroupId` | basket-order | **NEW fields only, same shape, homogeneous-only** | 9 | proposed |
 | `isAMO` per leg (request) | basket-order | **NEW** per-leg use of an existing field | 9 | proposed |
 | `AMO_PRE_OPEN_FREEZE` state, `MARKET_DATA_UNAVAILABLE` handling | market/session | **NEW** values on existing `today`/`amo` fields | 5 | proposed |
 | `requestUuid` as cancel/modify identifier, `409 ORDER_SUBMITTING` | cancel/modify | **NEW** (`appOrderID` path stays existing/unchanged) | 3 | proposed |
