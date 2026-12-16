@@ -41,7 +41,7 @@ Touched functions:
 
 **No request contract change.** Still `MakeOrderEntryRequest` (`src/contracts/order.contract.ts:5-19`), still validated by `MakeOrderEntrySchema` — this flow adds no new client-supplied field.
 
-**Response: additive to Flow 1's `202 AMO_ORDER_QUEUED` payload** (`src/controllers/orderController.ts:612`, documented in Flow 1's doc §20 — corrected shape: `{ payload: { result: {AppOrderID: null, OrderStatus: "AMO_ORDER_QUEUED"}, instrumentType, requestUuid }, code: "AMO_ORDER_QUEUED", success: true, message: "..." }`). New optional field on `payload`, sibling of `result`/`requestUuid`, nothing else in the existing shape changes:
+**Response: additive to Flow 1's `202 AMO_ORDER_QUEUED` response** (`src/controllers/orderController.ts:612`, documented in Flow 1's doc §20 — corrected shape, outer wrapper key is `data`, not `payload` (`api-contract-changes.md` §1, confirmed against `api-response.ts`): `{ data: { result: {AppOrderID: null, OrderStatus: "AMO_ORDER_QUEUED"}, instrumentType, requestUuid }, code: "AMO_ORDER_QUEUED", success: true, message: "..." }`). New optional field on `data`, sibling of `result`/`requestUuid`, nothing else in the existing shape changes:
 
 ```ts
 interface AmoFundCheckWarning {
@@ -95,7 +95,7 @@ No change to `tk_orders_logs` schema; `estimated_fund_requirement` is not mirror
 | TC14 | Known limitation — double counting both ways not reserved (not a bug, documented) | two orders, each individually affordable, not both together, queued back-to-back | **both** show `"SUFFICIENT"` or borderline-fine at their own queue time if queued in parallel/near-simultaneously before either's `estimated_fund_requirement` is visible to the other's sum query — only one can actually fill at release; this is the accepted non-reserving property, asserted explicitly, not treated as a race to fix | unit/property |
 | TC15 | Controller: queue succeeds even when fund-check throws unexpectedly | fund-check module throws (not just a caught Symphony error) | order still queues (`createQueuedAmoOrder` and the response are not inside the same try/catch as the fund-check), `fundCheck` omitted or `UNKNOWN`, no `5xx` | integration |
 | TC16 | Controller: response shape, flag on | queue during `AMO_BATCH_GAP`, feature flag on | `202`, `data.fundCheck` present with one of the three `status` values | integration |
-| TC17 | Controller: response shape, flag off | same request, flag off | `202`, `payload` is exactly Flow 1's `{requestUuid}` shape — `fundCheck` key absent, not `undefined`-valued | integration |
+| TC17 | Controller: response shape, flag off | same request, flag off | `202`, `data` is exactly Flow 1's `{requestUuid}` shape — `fundCheck` key absent, not `undefined`-valued | integration |
 | TC18 | `userService.getBalance` called with `userId`, not `clientID` | queue request where `userID`/`clientID` happen to differ in a test double | fund-check calls `getBalance(tokenUserId)` — the app user id — not `trustedOrderRequest.clientID` | unit (regression test for the subtle argument-order bug this flow is prone to — `getBalance` resolves `clientID` internally, passing a `clientID` in by mistake would silently look up the wrong/no user) |
 | TC19 | Live: queue a minimum-size AMO order during a real `AMO_BATCH_GAP`, Firoz's account | 1-share order | `fundCheck.status` reflects the account's real current balance | live — not yet run |
 
@@ -168,7 +168,7 @@ Status: **nothing built yet** — this document is the plan only, no code has be
 
 ## 15. Rollout
 
-**Flag**: gate this flow behind its own flag (e.g. `ENABLE_AMO_FUND_CHECK`), independent of `ENABLE_AMO`/`ENABLE_MARKET_CLOSE_CHECK` — because it adds a second live Symphony call (margindetails) to a code path that previously made none, a kill switch separate from AMO queueing itself means a margindetails outage/slowdown can be turned off without turning off AMO queueing entirely. When off: `payload` is exactly Flow 1's shape (`fundCheck` key absent — see TC17), zero behavior change from what ships with Flow 1 alone.
+**Flag**: gate this flow behind its own flag (e.g. `ENABLE_AMO_FUND_CHECK`), independent of `ENABLE_AMO`/`ENABLE_MARKET_CLOSE_CHECK` — because it adds a second live Symphony call (margindetails) to a code path that previously made none, a kill switch separate from AMO queueing itself means a margindetails outage/slowdown can be turned off without turning off AMO queueing entirely. When off: `data` is exactly Flow 1's shape (`fundCheck` key absent — see TC17), zero behavior change from what ships with Flow 1 alone.
 
 **Migration**: additive nullable column only (§3) — no backfill, no data migration, existing rows unaffected (see §3's transitional-undercount note, which self-resolves).
 
@@ -248,12 +248,37 @@ HTTP `202`.
 HTTP `202`. `fundCheck` key is entirely absent (not `null`) when the flag is off.
 
 **Wallet / Available Balance read — `GET /api/v1/user/getBalance`, the endpoint `userService.getBalance` serves (§0 Gap 1), with this flow's additive fields:**
+
+**Correction (per `api-contract-changes.md` §6, 2026-12-16 correction pass — confirmed against `userController.ts:20-23` → `user.services.ts:5-16`): there is no top-level `{balance}` field anywhere in this response.** `getBalance` passes `response.data?.result` from the broker straight through; `apiResponse.result` just wraps that raw Symphony structure in `data`. The field the app reads today as "balance" is `data.BalanceList[].limitObject.RMSSubLimits.netMarginAvailable`. The diff below was wrong in the previous version of this doc (it invented a top-level `balance` key that doesn't exist) — fixed to match the real shape, with `availableBalance`/`heldForOrders` as new siblings inside `RMSSubLimits`:
+
 ```bash
-curl https://stag-api.trackk.in/api/v1/user/getBalance \
+curl https://api.trackk.in/api/v1/user/getBalance \
   -H "Authorization: Bearer <jwt>"
 ```
 ```diff
--{ "balance": 20000.0 }
-+{ "balance": 20000.0, "availableBalance": 15000.0, "heldForOrders": 5000.0 }
+ {
+   "data": {
+     "BalanceList": [{
+       "limitHeader": { "...": "unchanged" },
+       "limitObject": {
+         "RMSSubLimits": {
+           "cashAvailable": 12000.0,
+           "collateral": 3000.0,
+           "marginUtilized": 0.0,
+-          "netMarginAvailable": 20000.0
++          "netMarginAvailable": 20000.0,
++          "availableBalance": 15000.0,
++          "heldForOrders": 5000.0
+         },
+         "marginAvailable": { "...": "unchanged" }
+       }
+     }]
+   },
+   "success": true,
+   "code": "SUCCESS"
+ }
 ```
+
 `availableBalance`/`heldForOrders` reuse the same `otherQueuedRequired`-style query this flow already builds for `fundCheck` (§0 Gap 1) — not a new calculation, a second consumer of it.
+
+**Open, not resolved by this flow (same as `api-contract-changes.md` §6): the exact placement of `availableBalance`/`heldForOrders` inside `RMSSubLimits` (vs. elsewhere in the structure) is a guess, not confirmed against real code or a backend implementation — needs sign-off before this flow builds against it.**

@@ -57,6 +57,19 @@ No existing Joi schema or typed response for `/get-orderbook` today — confirme
   - **Net effect, confirmed not inferred**: today's app would show a queued AMO order as "Active" (implying it's live at the exchange) while simultaneously treating it as non-cancellable/terminal in the action sheet — a materially misleading combination, worse than just "no distinct label." This is a real compatibility risk for any app version shipped before the classifier is updated, **not just a cosmetic gap**.
 - **Gate**: per Flow 1 §18, `ForceUpdateConfig` (`trackk_new/lib/features/force_update/models/force_update_config.dart`, confirmed present on this branch) is the existing mechanism for "app must be ≥ build N." Recommend treating the classifier update as a **required minimum build**, not a soft feature flag — because the risk above (false "Active" + non-cancellable) is actively misleading, not neutral-degraded. The exact `minBuild` is a mobile-team call, not decided here. Until that build is the enforced minimum, recommend **not actually surfacing `QUEUED` rows in production traffic** (ship the backend merge behind the existing `ENABLE_AMO` flag, or a dedicated sub-flag) even though the backend change itself is deployable — this is the same "ships an API response the app can't display correctly" dependency the parent doc's §4 flagged, now with the concrete mis-render traced instead of asserted.
 
+**Status label mapping for the UI** (per `api-contract-changes.md` §3, six badges — the exact mapping the classifier/badge-info work in §2a and §20 must implement, not just the five label names already listed in §20):
+
+```text
+QUEUED, SUBMITTING        → "Scheduled"
+OPEN / TRIGGERED / PARTIAL → "Pending"  (live at exchange, unchanged)
+FILLED                     → "Executed"
+PARTIAL + fill < qty       → "Partially executed"
+SUBMISSION_FAILED, CONFIRM_FAILED, broker REJECTED → "Rejected"
+CANCELLED                  → "Cancelled"
+```
+
+**Open, not resolved by this doc** (per `api-contract-changes.md` §3): the app's response parsers elsewhere (order-entry, cancel/modify) key off camelCase (`appOrderID`) while `get-orderbook` is PascalCase (`AppOrderID`) — unconfirmed whether that's an intentional per-endpoint inconsistency the app already handles, or something still to chase down. Worth keeping in mind while building the merge step's output shape, since it must stay PascalCase to match what Symphony/`orderbookRead.service.ts` already emit.
+
 **Errors**: none new — this flow only adds rows/fields to an existing 200 response; no new request validation, no new HTTP status.
 
 ## 3. State/Data changes

@@ -93,7 +93,7 @@ interface BasketOrderResponse {           // unchanged existing shape of the `da
   basketGroupId?: string;                 // NEW — only present when this call queued (every leg isAMO:true, AMO_BATCH_GAP); same CSPRNG shape as requestUuid (newRequestUUID(), orderController.ts:364), one per basket
 }
 ```
-`200 { data: { orders, successCount, failureCount, basketGroupId }, success, code, message }` — same status code, same `data`-wrapped envelope (`ApiResponse.result`, confirmed `src/utilities/api-response.ts`), and same inner shape as today's live response. The app's existing `data.orders`/`successCount`/`failureCount` read path needs no new branching; it only needs to additionally read `requestUuid` (always) and `basketGroupId` (when present, to know the call queued).
+`202 { data: { orders, successCount, failureCount, basketGroupId }, success, code: "SUCCESS", message }` — same status code pattern as the single-order queued case (§1 of `api-contract-changes.md`), same `data`-wrapped envelope (`ApiResponse.result`, confirmed `src/utilities/api-response.ts`), and same inner shape as today's live response. The app's existing `data.orders`/`successCount`/`failureCount` read path needs no new branching; it only needs to additionally read `requestUuid` (always) and `basketGroupId` (when present, to know the call queued).
 
 ### Response — per-leg queued/live visibility on reads (requirement 3, read side)
 
@@ -166,7 +166,7 @@ CREATE TABLE IF NOT EXISTS `tk_basket_amo_queue_links` (
 |---|---|---|---|---|
 | TC01 | All legs regular open hours | 2-leg basket, NSECM/CNC, `now` 14:00 | live submit, unchanged response shape, each leg `isAMO:false` sent to Symphony | unit |
 | TC02 | All legs in broker AMO window, `isAMO:true` requested | 2-leg basket, NSECM/CNC, `now` 15:45, each leg `isAMO:true` | **live submit** (not queued — §1 deviation), each leg's resolved `isAMO:true` passed to `POST /orders/basket` | unit |
-| TC03 | All legs in AMO_BATCH_GAP | 2-leg basket, NSECM/CNC, `now` 15:33, `isAMO:true` | queue whole basket: 2 `tk_orders` rows, same `basket_group_id`, `202 BASKET_AMO_QUEUED` | unit |
+| TC03 | All legs in AMO_BATCH_GAP | 2-leg basket, NSECM/CNC, `now` 15:33, `isAMO:true` | queue whole basket: 2 `tk_orders` rows, same `basket_group_id`, `202`, `code: "SUCCESS"` (no new code — same code as a live basket response, per `api-contract-changes.md`) | unit |
 | TC04 | Mixed basket: one leg open-eligible, one leg AMO_BATCH_GAP | 2-leg basket, `now` 15:33, only one leg sent `isAMO:true` | **whole basket queued** (§1a priority 2), including the leg that was individually live-eligible | unit |
 | TC05 | Mixed basket: one leg hard-closed (MIS past 15:10), one leg AMO_BATCH_GAP-eligible | MIS leg + CNC leg, `now` 15:33 | whole basket **rejected**, 400, MIS leg's own cutoff message (hard-closed wins over queue-eligible) | unit |
 | TC06 | `isAMO` not sent on any leg (today's default) | 2-leg basket, `now` 15:33, no `isAMO` on any leg | unchanged current behavior: whole basket rejected 400, nothing queued | unit (regression) |

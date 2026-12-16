@@ -4,7 +4,11 @@ Epic: **ENG-846**. One flow, start to finish, with the exact request/response bo
 
 All real routes below were verified directly against `tk_frontend_trading_api` route files, not assumed.
 
-**Status: approved (Plannotator, 2026-12-16).** Flow docs (`flow-01`, `flow-04`, `flow-06`, `flow-09`, `flow-10`) are synced to this contract. Safe to build against.
+**Open, not resolved by this doc — host/path prefix mismatch.** Every curl example below uses `https://api.trackk.in/api/v1/...`. The app's actual configured base URLs are `https://prod-api.trackk.in/trading/api/v1/...` (prod) and `https://stag-api.trackk.in/trading/api/v1/...` (staging), per frontend's field-name check. This repo's Express route files only define the path after the gateway (`/order-entry`, `/market/session`, etc.) — the host and `/trading` segment are added by infra/gateway config outside this repo, so it can't be confirmed from here. Needs confirming with whoever owns the API gateway before frontend builds against these URLs as written.
+
+**Open, not resolved by this doc — zero client-side consumption today.** Checked against the actual Flutter app (`trackk_new`, `trading-stag` branch): `isAMO` is hardcoded `false` in the request builder (`lib/models/order_placement_models.dart:55`, with an explicit comment that nothing may set it true) and there is no code anywhere in `lib/` referencing `requestUuid`, `fundCheck`, `priceBandWarning`, `AMO_ORDER_QUEUED`, `QUEUED`/`SUBMITTING` statuses, or `GET market/session`. The order-entry response parser (`order_response_parser.dart:56-59`) would classify a queued-AMO response (`AppOrderID` empty, `action == place`) as `OrderStatusUnknown`, not a success. "Shipped, Flow 1" below means shipped on the backend only — the app cannot trigger or display any of it yet.
+
+**Status: corrections pending re-approval (2026-12-16).** The "approved, safe to build against" status below was wrong — frontend (@Nidhi) checked this doc against live production captures and real app-parser code and found several "confirmed against real code" claims here did not match reality. Re-verified directly against this repo's `userController.ts`/`user.services.ts`, `orderbookRead.service.ts`, and `api-response.ts`; corrections below are confirmed, not just reported. Flow docs (`flow-01`, `flow-04`, `flow-06`, `flow-09`, `flow-10`) are synced to this contract's structure but not to these corrections yet.
 
 ```mermaid
 sequenceDiagram
@@ -57,19 +61,21 @@ curl -X POST https://api.trackk.in/api/v1/order/order-entry \
 
 **Naming correction, confirmed against real code (`src/utilities/api-response.ts`, `ApiResponse.result`) — every example below uses `data` as the outer wrapper key, matching the app's existing parser exactly. An earlier draft of this doc used `payload` throughout, which does not match what the app actually receives or reads — that was a bug in this doc, not a proposed rename. `ApiResponse.result(res, data, status, code, success, message)` always serializes to `res.json({ data, success, code, message })`, confirmed at every call site below.**
 
-**(a) Regular market hours — same `data.result` shape as today; `requestUuid` and `message` are new additive siblings (every order gets a `requestUuid` at request time regardless of outcome, so it's sent here too, not just on the queued path):**
+**Correction (frontend field-name check, confirmed against `userController.ts`/`user.services.ts` pattern — `orderController.ts:686` passes `{ result: data?.result, instrumentType }` straight through with no `message` argument):** a successful order today has **no `OrderStatus`** in `data.result` (Symphony returns `AppOrderID` + `ClientID` only) and **no top-level `message`** (the param is optional and nothing is passed on this path, so the key serializes as `undefined`/absent). The examples below were wrong on both points — fixed:
+
+**(a) Regular market hours — same `data.result` shape as today (`AppOrderID`, `ClientID`, no `OrderStatus`); `requestUuid` is a new additive sibling (every order gets a `requestUuid` at request time regardless of outcome, so it's sent here too, not just on the queued path). No top-level `message` on success today — not added by this flow:**
 ```json
-{ "data": { "result": { "AppOrderID": "1100000012345678", "OrderStatus": "PLACED" }, "instrumentType": "NSECM", "requestUuid": "TKK-a1b2c3" }, "code": "SUCCESS", "success": true, "message": "Order placed." }
+{ "data": { "result": { "AppOrderID": "1100000012345678", "ClientID": "TF30117" }, "instrumentType": "NSECM", "requestUuid": "TKK-a1b2c3" }, "code": "SUCCESS", "success": true }
 ```
 HTTP `200`. Confirmed at `orderController.ts:686`: `apiResponse.result(res, { result: data?.result, instrumentType }, ...)`.
 
-**(b) Live AMO window, Symphony reachable (today 15:40 → next-day 08:58) — same addition. The broker is called inline, right now, same as always — `appOrderID` is still returned, `requestUuid` is additionally sent alongside it:**
+**(b) Live AMO window, Symphony reachable (today 15:40 → next-day 08:58) — same addition. The broker is called inline, right now, same as always — `AppOrderID` is still returned, `requestUuid` is additionally sent alongside it:**
 ```json
-{ "data": { "result": { "AppOrderID": "1100000012345678", "OrderStatus": "PLACED" }, "instrumentType": "NSECM", "requestUuid": "TKK-a1b2c3" }, "code": "SUCCESS", "success": true, "message": "Order placed." }
+{ "data": { "result": { "AppOrderID": "1100000012345678", "ClientID": "TF30117" }, "instrumentType": "NSECM", "requestUuid": "TKK-a1b2c3" }, "code": "SUCCESS", "success": true }
 ```
 HTTP `200`. Same shape as (a) — the app does not need to branch on this case at all.
 
-**(c) `AMO_BATCH_GAP` (today 15:30–15:40) — the new, third case. No inline Symphony call happens at all; the order is queued for the scheduler to submit later, so there is no broker order id yet. Minimal diff from (a)/(b): same `data.result` shape stays, just with `AppOrderID:null` and a new `OrderStatus`, plus `requestUuid`/`fundCheck`/`priceBandWarning` added as siblings — the app's existing `data.result.AppOrderID`/`OrderStatus` read path keeps working unmodified. Confirmed at `orderController.ts:612`: `apiResponse.result(res, { requestUuid }, ...)` is today's actual queued call — this flow extends that same `data` object with `result`/`fundCheck`/`priceBandWarning`:**
+**(c) `AMO_BATCH_GAP` (today 15:30–15:40) — the new, third case. No inline Symphony call happens at all; the order is queued for the scheduler to submit later, so there is no broker order id yet. Correction: since (a)/(b) have no `OrderStatus` field today (see above), `OrderStatus` is a genuinely new field on `data.result` in this case, not a new value on an existing field — the app's parser needs to add handling for it, it is not a drop-in. `AppOrderID:null` plus `requestUuid`/`fundCheck`/`priceBandWarning` added as siblings. Confirmed at `orderController.ts:612`: `apiResponse.result(res, { requestUuid }, ...)` is today's actual queued call — this flow extends that same `data` object with `result`/`fundCheck`/`priceBandWarning`:**
 ```json
 {
   "data": {
@@ -111,7 +117,7 @@ Both are **optional, additive, non-blocking** — the order queues regardless of
 
 | Field | Status |
 |---|---|
-| Case (c) `data.result` | **EXISTING shape, new values** — same `{AppOrderID, OrderStatus}` fields as (a)/(b), just `AppOrderID:null` and a new `OrderStatus` value. Deliberately kept so the app's existing parser doesn't need new branching. |
+| Case (c) `data.result` | **`AppOrderID` EXISTING (now `null`); `OrderStatus` is a NEW field**, not present in (a)/(b) today — correction, see above. The app's parser needs new branching to read it, not a drop-in. |
 | `code: "AMO_ORDER_QUEUED"` | **NEW** — shipped, Flow 1. |
 | `requestUuid` on `data` | **NEW, additive only, present in all three cases (a)/(b)/(c)** — shipped, Flow 1. Every order gets a `requestUuid` at request time regardless of outcome, so it's sent even when `AppOrderID` is already present. |
 | `fundCheck`, `priceBandWarning` siblings on `data` | **NEW, additive only, case (c) only** — added next to `result`, not replacing it. |
@@ -319,22 +325,26 @@ curl "https://api.trackk.in/api/v1/order/get-orderbook?clientID=TF30117" \
 
 **Field-name correction, confirmed against real code (`orderController.ts:1358`):** this endpoint does **not** use the `data` envelope at all — `getOrders` hand-builds its own response, bypassing `ApiResponse.result` entirely: `res.json({ type: "success", code: "s-orders-0001", description: "...", result: result.orders, pagination: ... })`. The array of orders is under **`result`**, not `orders` and not `data` — an earlier draft of this doc showed a bare `{orders: [...]}` shape, which was wrong on both the wrapper and the field name.
 
-Same per-row fields, same shape as today — the only change is two new values a field can now hold, plus one new field. `requestUuid` is sent on **every** row, Scheduled or not — not only when `appOrderID` is still null:
+**Casing correction (frontend field-name check, confirmed against `orderbookRead.service.ts:142,162-164,211,228,266,286`):** each row is Symphony's own PascalCase order object, passed through largely unmodified — `AppOrderID`, `OrderStatus`, `TradingSymbol`, `OrderQuantity`, not the camelCase/snake_case `appOrderID`/`order_status`/`symbol`/`qty` this doc showed below. There is no casing-normalization layer in this service. Fixed:
+
+Same per-row fields, same shape as today — the only change is two new values a field can now hold, plus one new field. `requestUuid` is sent on **every** row, Scheduled or not — not only when `AppOrderID` is still null:
 
 ```diff
  { "type": "success", "code": "s-orders-0001", "description": "Success order book", "result": [
--  { "appOrderID": "1100...", "order_status": "PLACED", "symbol": "VODAFONE IDEA", "qty": 50 }
-+  { "appOrderID": "1100...", "requestUuid": "TKK-a1b2c3", "order_status": "PLACED", "symbol": "VODAFONE IDEA", "qty": 50 }
-+  { "appOrderID": null, "requestUuid": "TKK-a1b2c3", "order_status": "QUEUED", "symbol": "VODAFONE IDEA", "qty": 50 }
+-  { "AppOrderID": "1100...", "OrderStatus": "PLACED", "TradingSymbol": "VODAFONE IDEA", "OrderQuantity": 50 }
++  { "AppOrderID": "1100...", "requestUuid": "TKK-a1b2c3", "OrderStatus": "PLACED", "TradingSymbol": "VODAFONE IDEA", "OrderQuantity": 50 }
++  { "AppOrderID": null, "requestUuid": "TKK-a1b2c3", "OrderStatus": "QUEUED", "TradingSymbol": "VODAFONE IDEA", "OrderQuantity": 50 }
  ], "pagination": { "...": "unchanged" } }
 ```
 
 | Field | Status |
 |---|---|
-| `requestUuid` on an order-book row | **NEW** — proposed, Flow 3/4. `appOrderID` already existed; `requestUuid` is net-new, and sent on every row (not only Scheduled ones) so a Pending/Executed row can also be acted on by `requestUuid` — same `requestUuid` sent back on queue/placement (step 1), and what section 4's cancel/modify call takes as input. |
-| `appOrderID: null` | **NEW usage** — the field already existed, but a null value here (meaning "not yet at the broker") is new; today every row always had a real broker id. |
-| `order_status: "QUEUED"` / `"SUBMITTING"` | **NEW values** — proposed, Flow 2/4. `order_status` itself is an existing field; these two string values didn't exist before. |
-| Everything else (`symbol`, `qty`, etc.) | **EXISTING** — unchanged. |
+| `requestUuid` on an order-book row | **NEW** — proposed, Flow 3/4. `AppOrderID` already existed; `requestUuid` is net-new, and sent on every row (not only Scheduled ones) so a Pending/Executed row can also be acted on by `requestUuid` — same `requestUuid` sent back on queue/placement (step 1), and what section 4's cancel/modify call takes as input. |
+| `AppOrderID: null` | **NEW usage** — the field already existed, but a null value here (meaning "not yet at the broker") is new; today every row always had a real broker id. |
+| `OrderStatus: "QUEUED"` / `"SUBMITTING"` | **NEW values** — proposed, Flow 2/4. `OrderStatus` itself is an existing field (PascalCase, Symphony-sourced); these two string values didn't exist before. |
+| Everything else (`TradingSymbol`, `OrderQuantity`, etc.) | **EXISTING** — unchanged, PascalCase throughout (Symphony passthrough, no casing-normalization layer). |
+
+**Open, not resolved by this doc:** the mobile app's response parsers elsewhere on this page (order-entry, cancel/modify) key off camelCase (`appOrderID`) while this endpoint is PascalCase (`AppOrderID`) — confirm with frontend whether that's an intentional per-endpoint inconsistency the app already handles, or something this doc is still getting wrong.
 
 **Status label mapping for the UI** (Flow 1 §3 / PRD §8 / Figma dev-ready mockups — six badges, not a map edit, real frontend work):
 
@@ -442,25 +452,38 @@ curl https://api.trackk.in/api/v1/user/getBalance \
   -H "Authorization: Bearer <jwt>"
 ```
 
-Additive to the existing response — surfaces funds reserved by all of this client's currently-Scheduled AMO orders (Figma "Held for an order" / "Available Balance" UI). Wrapped in the real `data` envelope, confirmed at `userController.ts` (`getBalance`): `apiResponse.result(res, responseData, ...)`:
+**Correction (frontend field-name check, confirmed against `userController.ts:20-23` → `user.services.ts:5-16`): there is no `{balance}` field anywhere in this response today.** `getBalance` passes through `response.data?.result` from the broker unmodified — the `apiResponse.result(res, responseData, ...)` call wraps that raw Symphony structure in `data`, nothing more. The real shape is `data.BalanceList[].limitObject.RMSSubLimits.netMarginAvailable` (the field the app currently reads and shows as "balance"), plus sibling fields like `cashAvailable`, `collateral`, `marginUtilized`, `MTM`. The earlier `{"balance": 20000.0}` "existing" baseline in this doc does not exist in the code — fixed:
 
 ```diff
  {
    "data": {
--    "balance": 20000.0
-+    "balance": 20000.0,
-+    "availableBalance": 15000.0,
-+    "heldForOrders": 5000.0
+     "BalanceList": [{
+       "limitHeader": { "...": "unchanged" },
+       "limitObject": {
+         "RMSSubLimits": {
+           "cashAvailable": 12000.0,
+           "collateral": 3000.0,
+           "marginUtilized": 0.0,
+-          "netMarginAvailable": 20000.0
++          "netMarginAvailable": 20000.0,
++          "availableBalance": 15000.0,
++          "heldForOrders": 5000.0
+         },
+         "marginAvailable": { "...": "unchanged" }
+       }
+     }]
    },
    "success": true,
    "code": "SUCCESS"
  }
 ```
 
+**Open, not resolved by this doc:** exact placement of `availableBalance`/`heldForOrders` within `RMSSubLimits` (shown above) vs. elsewhere in the structure is a guess, not confirmed against real code or a backend implementation — needs sign-off before Flow 6 builds against it.
+
 | Field | Status |
 |---|---|
-| `balance` | **EXISTING** — the only field returned today. |
-| `availableBalance`, `heldForOrders` | **NEW** — proposed, Flow 6. Not built yet. |
+| `netMarginAvailable` (shown in app as "balance"), `cashAvailable`, `collateral`, `marginUtilized`, `MTM`, etc. | **EXISTING** — raw Symphony passthrough, unmodified by this backend. |
+| `availableBalance`, `heldForOrders` | **NEW** — proposed, Flow 6. Not built yet. Placement within the structure not yet confirmed. |
 
 - Never a hard ledger hold (confirmed: no reserve/debit API exists) — this is a computed display value, matches Figma's explicit dev note that a real fund block isn't buildable today.
 - Hard rejection only happens at release (step 5), with message: *"The order is rejected due to an insufficient balance in your wallet."* — **NEW** message/behavior, proposed Flow 2/6.
@@ -481,22 +504,24 @@ Additive to the existing response — surfaces funds reserved by all of this cli
 |---|---|---|---|---|
 | `data` as the outer envelope key, on every endpoint except `market/session` and `get-orderbook` (which use `result`, not `data`) | all | **EXISTING** — zero change. Confirmed via `src/utilities/api-response.ts`. An earlier draft of this doc used `payload` throughout; corrected to match reality. | — | already live |
 | Case (c) `202 AMO_ORDER_QUEUED` + `requestUuid` | order-entry | **NEW** response shape, only for the `AMO_BATCH_GAP` case (endpoint itself existing) | 1 | shipped |
-| Cases (a)/(b) regular-hours and live-AMO-window responses | order-entry | **EXISTING** — zero change, `appOrderID` still returned | — | already live |
+| Cases (a)/(b) regular-hours and live-AMO-window responses | order-entry | **EXISTING** — zero change, `AppOrderID` still returned (no `OrderStatus`, no top-level `message` — corrected, see §1) | — | already live |
 | `amo{}` block | market/session | **NEW** object (endpoint itself existing) | 1 | shipped |
 | `fundCheck` | order-entry | **NEW** object, present whenever its flag is on | 6 | proposed |
 | `priceBandWarning` | order-entry | **NEW** object, present only when price is out of band | 10 | proposed |
-| `availableBalance` / `heldForOrders` | wallet balance | **NEW** fields (`balance` field existing) | 6 | proposed |
+| `availableBalance` / `heldForOrders` | wallet balance | **NEW** fields — existing baseline is `netMarginAvailable` inside `BalanceList[].limitObject.RMSSubLimits`, not a top-level `balance` field as earlier drafts claimed — corrected, see §6 | 6 | proposed |
 | `SYMBOL_BANNED`, `SYMPHONY_404_AMBIGUOUS_ESCALATED`, full rejection-copy catalog | orderbook read (async, release-time) | **EXISTING catalog**, 2 codes **NEW** for AMO release-time rejection — no synchronous order-entry rejection exists | 10 | mixed |
 | Basket response (a) `data: {orders, successCount, failureCount}` | basket-order | **EXISTING** — zero change | — | already live |
 | Basket response (b), same `data` shape + `requestUuid` per leg + `basketGroupId` | basket-order | **NEW fields only, same shape, homogeneous-only** | 9 | proposed |
 | `isAMO` per leg (request) | basket-order | **NEW** per-leg use of an existing field | 9 | proposed |
 | `AMO_PRE_OPEN_FREEZE` state, `MARKET_DATA_UNAVAILABLE` handling | market/session | **NEW** values on existing `today`/`amo` fields | 5 | proposed |
 | `requestUuid` as cancel/modify identifier, `409 ORDER_SUBMITTING` | cancel/modify | **NEW** (`appOrderID` path stays existing/unchanged) | 3 | proposed |
-| `QUEUED`, `SUBMITTING` statuses + 6-state badge mapping | order book | **NEW** values on existing `order_status` field | 1, 2, 4 | proposed |
+| `QUEUED`, `SUBMITTING` statuses + 6-state badge mapping | order book | **NEW** values on existing `OrderStatus` field (PascalCase, Symphony passthrough — corrected, see §3) | 1, 2, 4 | proposed |
 | `requestUuid` on an order-book row | order book | **NEW** field | 3, 4 | proposed |
 | `clientID`, `exchangeSegment`, `orderType`, etc. (order-entry request body) | order-entry | **EXISTING** — zero change | 1 | already live |
 | `x-request-id` idempotency header | basket-order | **EXISTING** — zero change, already sent today | — | already live |
 | `appOrderID`+`clientID` query params on cancel, `appOrderID` body field on modify | cancel/modify | **EXISTING** — zero change | — | already live |
-| `balance` (plain) | wallet balance | **EXISTING** — zero change | — | already live |
+| `netMarginAvailable` (shown in app as "balance") inside `BalanceList[].limitObject.RMSSubLimits` | wallet balance | **EXISTING** — zero change, corrected baseline (no top-level `balance` field — see §6) | — | already live |
+| Flutter app (`trackk_new`) client-side support for any row above marked "shipped" | app | **NOT BUILT** — `isAMO` is hardcoded `false` in the request model, no code reads `requestUuid`/`fundCheck`/`priceBandWarning`/`AMO_ORDER_QUEUED`/queued statuses/`market/session`, and the response parser would misclassify a queued response as an error | 1 | not started |
+| Host/path prefix on every curl example (`api.trackk.in/api/v1` vs. the app's actual `prod-api.trackk.in/trading/api/v1` / `stag-api.trackk.in/trading/api/v1`) | all | **unconfirmed** — gateway/infra config, outside this repo's route files | — | open question |
 
-Sources: PRD (Confluence 39944193), Figma "Dev Ready — App Revamp 2026" (node 40746:4831), flow docs `flow-01`–`flow-10` in this directory, `tk_order_error_catalog` migration, and direct reads of `orderRoutes.ts` / `routes/index.ts` / `routes/v1/index.ts` / `marketSessionRoutes.ts` / `userRoutes.ts` / `orderController.ts` / `marketSessionController.ts` / `marketSession.utils.ts` to confirm every URL and response shape above against real code. Push to repo + attach to epic ENG-846.
+Sources: PRD (Confluence 39944193), Figma "Dev Ready — App Revamp 2026" (node 40746:4831), flow docs `flow-01`–`flow-10` in this directory, `tk_order_error_catalog` migration, direct reads of `orderRoutes.ts` / `routes/index.ts` / `routes/v1/index.ts` / `marketSessionRoutes.ts` / `userRoutes.ts` / `orderController.ts` / `marketSessionController.ts` / `marketSession.utils.ts` / `userController.ts` / `user.services.ts` / `orderbookRead.service.ts` / `api-response.ts` to confirm every URL and response shape above against real code, and a direct read of the Flutter app (`trackk_new`, `trading-stag` branch: `order_response_parser.dart`, `order_placement_models.dart`, `api_constant.dart`) to confirm current client-side support. Push to repo + attach to epic ENG-846.
