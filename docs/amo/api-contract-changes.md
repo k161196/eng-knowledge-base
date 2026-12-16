@@ -4,7 +4,7 @@ Epic: **ENG-846**. One flow, start to finish, with the exact request/response bo
 
 All real routes below were verified directly against `tk_frontend_trading_api` route files, not assumed.
 
-**Status: iterating, not yet approved.** Only this doc is being changed right now — flow docs (`flow-01`–`flow-10`) are not being updated to match until this contract is confirmed.
+**Status: approved (Plannotator, 2026-12-16).** Flow docs (`flow-01`, `flow-04`, `flow-06`, `flow-09`, `flow-10`) are synced to this contract. Safe to build against.
 
 ```mermaid
 sequenceDiagram
