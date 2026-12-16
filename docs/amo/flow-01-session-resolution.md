@@ -19,6 +19,12 @@ Touched functions (all on `main`):
 
 **Out of scope, explicitly not this flow:** releasing/submitting queued orders at market open (Flow 2 — no scheduler exists yet, a queued row currently has nothing that submits it).
 
+**Gaps added per round-2 validation (PRD + Figma cross-check), not yet implemented:**
+
+- **AMO window does not vary by order type or CAS-eligibility, and PRD §6 requires it to.** PRD's table gives different AMO-entry cutoffs by order type and CAS-eligibility (Delivery market 15:30/15:36 non-CAS/CAS, Delivery limit 15:30/15:38, Intraday 15:15/15:15). `main`'s code has exactly one global `AMO_START_TIME`/`AMO_STOP_TIME` pair (§1 above) with no CAS or order-type branching at the AMO-acceptance boundary itself — confirmed `isCasStock`/`isCasStockInMaster` (`casContext.utils.ts`) is wired only into the existing CAS closing-auction cutoff, never into `isInAmoWindow`. This needs new `tk_market_config` keys per CAS/order-type before this flow is PRD-complete — tracked here as an explicit, unimplemented scope item, not just a numeric bug (the 15:26-vs-15:40 `AMO_START_TIME` error above is a separate, second bug layered on top of this one).
+- **"AMO scheduled" notification (PRD §10) never fires today.** `notifyFromApiResponse` (`src/utils/notification.utils.ts`, enum includes `order-placed`) is called from every other `makeOrderEntry` success path, but the `queueAsAmo` branch (`orderController.ts:603-611`) returns at line 611 **before** reaching it — confirmed by direct read. Queuing an AMO order today fires zero in-app notification, despite PRD §10 requiring one ("AMO scheduled — in-app"). Fix: call `notifyFromApiResponse` (or an AMO-specific variant) before returning from the `queueAsAmo` branch, using the existing `order-placed`-shaped mechanism rather than inventing a new one. (Release-time notifications — executed/partially executed/rejected/cancelled — are Flow 2's responsibility via the existing `postbackRepository.ts` `NOTIFY_STATUSES` pipeline, not this flow's.)
+- **Gold & Silver order screens (PRD §5 scope) are untested, not unsupported.** Gold/Silver order placement (`lib/features/gold_etf/utils/gold_etf_invest.dart`) routes through the same shared Amount First/Classic widgets and the same `/order-entry` endpoint this flow already intercepts, keyed by `exchangeSegment`/`productType` generically — there is no equity-only gate in `checkMarketOpenFromFile`. This flow's engine almost certainly already covers Gold/Silver AMO by construction, but nobody has written a test confirming it. Add one explicit test case (a Gold/Silver-segment `isAMO:true` request queues correctly) rather than leaving this as an untested assumption — see TC19.
+
 **Resolved (was "critical finding, needs confirmation" in earlier revisions) — confirmed with evidence, not guessed**: review attached a screenshot of the actual live RMS automation config (the system that runs the broker's own "Start/Stop Storing AMO"/"Place AMO" rules), saved at [`assets/rms-amo-automation-config.png`](assets/rms-amo-automation-config.png). It shows, verbatim, per segment:
 - **Start Storing AMO** — BSECM, NSECM, BSEFO, NSEFO — all at **15:26:00** (3:26:00 PM)
 - **Stop Storing AMO** — BSEFO, BSECM, NSEFO, NSECM — all at **08:58:00** (matches `AMO_STOP_TIME` exactly — correct, no change needed)
@@ -68,6 +74,19 @@ Responses:
 
 None — `tk_orders`/`tk_orders_logs` columns unchanged (`order_status` is a free-text column already holding non-enumerated values like `"PLACED"`, `"MODIFIED"`; `"QUEUED"` is just a new value in it, not a schema change). `is_amo` column already existed, already used by `PENDING_AMO_SQL`/orderbook visibility logic (`src/utils/orderAdmission.ts`), unaffected.
 
+**Added per round-2 validation — internal status → PRD user-facing label mapping.** PRD §8 and the Figma dev-ready mockups both define exactly six user-facing order states: Scheduled / Pending / Executed / Partially executed / Rejected / Cancelled. This flow introduces exactly one new internal value and nothing in this doc previously stated how it maps:
+
+| Internal `order_status` | PRD/Figma user-facing label | Owning flow |
+|---|---|---|
+| `QUEUED` | **Scheduled** | this flow |
+| `SUBMITTING` | **Scheduled** (still, until resolved — not a distinct user-facing state) | Flow 2 |
+| any live broker status (`OPEN`, `TRIGGERED`, `PARTIAL`...) | **Pending** / **Partially executed** | existing, unchanged |
+| `FILLED` | **Executed** | existing, unchanged |
+| `SUBMISSION_FAILED`, `CONFIRM_FAILED`, broker `REJECTED` | **Rejected** | Flow 2 |
+| `CANCELLED` | **Cancelled** | existing, unchanged |
+
+This mapping lives logically at the orderbook-read/frontend-status-badge layer (Flow 4's scope, not a new field this flow writes), stated here because `QUEUED` is the value this flow introduces and no other document defined its label. Partial-fill handling for an AMO order *after* it reaches the broker (PRD's "Partially executed") is not special — once `confirmQueuedAmoOrder` (Flow 2) writes the broker's initial ack, subsequent fills flow through the existing, unmodified postback pipeline (`postbackRepository.ts`) exactly like any non-AMO order; nothing in this flow or Flow 2 needs to model partial fills specially.
+
 ## 4. Test Cases
 
 Grounded in the actual constants in `marketCalendarCheck.utils.ts` (not memory): `MARKET_OPEN_TIME="09:15"`, `CUTOFF_DEFAULT="15:30"` (CNC/delivery, and anything unmatched), `CUTOFF_INTRADAY="15:10"` (MIS, any segment), `CUTOFF_FNO="15:30"` (NRML on a derivative segment: NSEFO/BSEFO/MCXFO/NCDEX/NSECD/BSECD), `CUTOFF_POSITION_CONVERSION="15:10"`, `CUTOFF_INTRADAY_SQUARE_OFF="15:14"`, `AMO_START_TIME="15:40"` (**confirmed wrong — see §1, real value is 15:26**), `AMO_STOP_TIME="08:58"` (confirmed correct).
@@ -92,12 +111,13 @@ Grounded in the actual constants in `marketCalendarCheck.utils.ts` (not memory):
 | TC16 | Controller: `userID` matching `clientID` is accepted | `userID === clientID`, batch-gap session | queues normally | integration (implemented) |
 | TC17 | `createQueuedAmoOrder` insert shape | any valid queued request | `app_order_id` stays null, `order_status="QUEUED"`, mirrored `tk_orders_logs` row with `event_type="AMO_ORDER_QUEUED"` | integration — **not yet added** as its own direct repository test (currently only exercised indirectly through TC13 via a mock) |
 | TC18 | Live: place during AMO_BATCH_GAP on prod, minimal size | 1-share order, Firoz account | 202 queued | live — not yet run |
+| TC19 | Gold/Silver-segment AMO queues correctly (added round-2 validation) | Gold ETF symbol, `isAMO:true`, `now` in AMO_BATCH_GAP | queues via the same `createQueuedAmoOrder` path as any equity order, `202 AMO_ORDER_QUEUED` | integration — **not yet added**, currently an untested assumption |
 
 ## 5. Test Files
 
 - `src/tests/amoBatchGap.test.ts` (new) — TC05-TC09
 - `src/tests/marketCutoffControllers.test.ts` (extended) — TC13-TC16
-- Still needed: TC10 (CAS variant of the gap), TC12 (boundary-race assertion), TC17 (direct repository test, not just through the controller mock), TC18 (live)
+- Still needed: TC10 (CAS variant of the gap), TC12 (boundary-race assertion), TC17 (direct repository test, not just through the controller mock), TC18 (live), TC19 (Gold/Silver segment coverage)
 
 Coverage gate: 99% lines/branches on the touched blocks of `marketCalendarCheck.utils.ts`, `orderController.ts` (`makeOrderEntry`), and the new `createQueuedAmoOrder` — scoped to this diff.
 
@@ -130,6 +150,8 @@ Freeze `externalPayload` as written into `tk_orders_logs.raw_payload` by `create
 **Design proposed per review feedback**: introduce a client-supplied `idempotencyKey` on the contract (§2), used as the dedupe key — `createQueuedAmoOrder` checks for an existing row with the same key before inserting (same `INSERT ... ON CONFLICT` pattern `placeOrder` already uses for `app_order_id`, just keyed on `idempotencyKey` instead). Rollout: optional field now (older app versions keep today's behavior — no dedupe, documented as a known gap for them), **enforced (required) once a minimum app version is set** — the exact version gate is a product/mobile-team decision, not an engineering one, and isn't set yet.
 
 fast-check test once built: generate N replays of the same `idempotencyKey` within a short window, assert exactly one `QUEUED` row results.
+
+**Added per round-2 validation — this is PRD §9's "duplicate-submission guard on confirm tap," not a hypothetical.** Confirmed: `orderIdempotencyGuard` (`src/middleware/orderIdempotencyMiddleware.ts`), a request-level dedupe-by-`x-request-id` middleware, already exists and is already wired on `/basket-order` (`orderRoutes.ts:20`) — but **not** on `/order-entry` (`orderRoutes.ts:19`), the exact route this flow's AMO queueing lives on. Frontend-side, a reusable in-flight-request guard pattern already exists too: `lib/features/order_ladder/controllers/ladder_controller.dart:84,742-747` (`_isPlacingOrder` flag). But the Amount First screen — the PRD's own primary flow, and the one its §2 usage data is measured against — has no equivalent guard (`amount_first_order_controller.dart`, no `isSubmitting`/debounce found). Figma's dev-ready mockups confirm this is an acknowledged, designed-for case, not an edge case being waved off: a distinct "Amount first order screen cases" frame is explicitly titled *"when another order is being placed."* **Fix recommendation**: wire `orderIdempotencyGuard` onto `/order-entry` (same pattern as `/basket-order`) as part of this flow or as an explicit prerequisite to it, and flag the Amount First screen's missing frontend debounce to the app team — the backend `idempotencyKey` design above is the durable fix for timeout+retry; the existing middleware is a cheaper near-term stopgap for the common double-tap case specifically.
 
 ## 11. TLA+ model
 

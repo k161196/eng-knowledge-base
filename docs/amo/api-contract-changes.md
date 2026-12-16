@@ -40,12 +40,26 @@ This is a **warning only** — the order is still queued, not rejected. Known, a
 ```
 Source: `flow-09-basket-amo-scope.md` §2, §3 (new nullable `tk_orders.basket_group_id` column).
 
-**Proposed (Flow 10 — price-band/suspended-delisted)**: when a symbol fails the new `checkAmoSymbolEligibility` check (banned/suspended/delisted) at queue time, the order-entry response returns a structured rejection instead of a generic failure, so the app can show a specific message rather than a vague error:
+**Proposed (Flow 10 — symbol eligibility)**: when a symbol fails the new `checkAmoSymbolEligibility` check (banned/suspended/delisted) at queue time, the order-entry response returns a structured rejection instead of a generic failure, so the app can show a specific message rather than a vague error:
 ```
 400 Bad Request
 { "status": "AMO_SYMBOL_INELIGIBLE", "reason": { "code": "SYMBOL_BANNED", "detail": "..." } }
 ```
 Source: `flow-10-price-band-wiring.md` §2, §10 (structured `{code, detail}` reason shape, replacing a free-text string).
+
+**Proposed (Flow 10 — price-band warning, added round-2 validation)**: a genuinely separate item from the symbol-eligibility reject above — a soft, non-blocking warning (same additive pattern as Flow 6's `fundCheck`) when a Limit order's price falls far outside the instrument's circuit band:
+```
+202 Accepted
+{ "status": "AMO_ORDER_QUEUED", "requestUuid": "<uuid>", "priceBandWarning": { "limitPrice": 1800, "bandHigh": 1250, "bandLow": 950, "message": "..." } }
+```
+The order still queues — this never rejects. Source: `flow-10-price-band-wiring.md` §1a (new section; the original version of this document incorrectly scoped PRD §9's price-band requirement as "out of scope," corrected this round).
+
+**Proposed (Flow 6 — Available Balance, added round-2 validation)**: a second, separate surface from the order-entry response above — the wallet/profile balance read gains additive fields reflecting funds reserved by all of this client's currently-`QUEUED` AMO orders, matching the Figma dev-ready mockups' "Held for an order"/"Available Balance" UI:
+```
+200 OK
+{ "balance": 20000.0, "availableBalance": 15000.0, "heldForOrders": 5000.0 }
+```
+Source: `flow-06-fund-blocking.md` §0 (gap added round-2 — reuses the same `otherQueuedRequired` calculation the order-entry `fundCheck` object already computes, exposed to a second consumer).
 
 ## 2. Market/session status — `GET /v1/market/session`
 
@@ -101,11 +115,14 @@ No new endpoint — purely a backend background process. The only app-visible ef
 | `202 AMO_ORDER_QUEUED` + `requestUuid` | order-entry response | 1 | shipped |
 | `amo` object on session status | `GET /v1/market/session` | 1 | shipped |
 | `fundCheck` object | order-entry `202` response | 6 | proposed |
+| `availableBalance`/`heldForOrders` | wallet/profile balance read | 6 | proposed (added round-2) |
 | `isAMO` per leg, `basketGroupId` | basket order-entry response | 9 | proposed |
 | `AMO_SYMBOL_INELIGIBLE` + structured reason | order-entry `400` response | 10 | proposed |
+| `priceBandWarning` object | order-entry `202` response | 10 | proposed (added round-2) |
 | `AMO_PRE_OPEN_FREEZE`, `MARKET_DATA_UNAVAILABLE` | session/market-status code union | 5 | proposed |
 | `requestUuid`-based cancel/modify | cancel/modify request body | 3 | proposed |
 | `QUEUED`, `SUBMITTING` order-book statuses | order book read | 2, 4 | proposed |
+| `Scheduled`/`Pending`/`Executed`/`Partially executed`/`Rejected`/`Cancelled` status badges | Orders tab | 1, 4 | proposed (added round-2 — confirmed non-trivial frontend work, not a map edit) |
 
 ## 9. Not yet resolved, flagged rather than guessed
 
@@ -113,5 +130,12 @@ No new endpoint — purely a backend background process. The only app-visible ef
 - Whether `conversionSquareOffController.ts` also adopts the new status codes (§2 above).
 - Symphony's real `/instruments/bansymbol` response shape, blocking Flow 10's symbol-eligibility check from being finalized (TC17 in `flow-10-price-band-wiring.md`).
 - Final orchestration of `basket_group_id` vs. a dedicated link table for Flow 9 — both options documented, decision deferred to implementation time.
+- **Added round-2 — notifications (PRD §10) are not wired for AMO anywhere in the plan set.** `notifyFromApiResponse` fires for every other order-placement path but the AMO `queueAsAmo` branch returns before reaching it (Flow 1 §1) — queuing an AMO order fires zero "AMO scheduled" notification today. Release-time executed/partial/rejected/cancelled notifications should inherit the existing `postbackRepository.ts` `NOTIFY_STATUSES` pipeline once Flow 2's scheduler exists, but no flow document currently states this as a requirement. Tracked here since it's a cross-cutting gap no single flow owns outright.
+- **Added round-2 — PRD §11's coded `reason` vocabulary (`market_closed`/`insufficient_funds`/`price_band`) on the `order_placement_failed` Mixpanel event is not wired to any AMO-specific rejection path.** Flow 6's `fundCheck.status` values and Flow 10's `AmoSubmissionFailureReason` codes are both new, disconnected vocabularies that never reach this analytics event — an AMO fund-shortfall nudge or a release-time symbol-ban rejection is currently analytics-invisible. A release-time rejection in particular has no synchronous HTTP response to hook a frontend event off of at all; a backend server-to-server Mixpanel call (precedent: `giftEligibilityReconcileJob.ts`) is the likely shape, with an explicit code-to-`reason` mapping table, once Flow 2's scheduler exists.
+- **Added round-2 — Gold & Silver order screens (PRD §5, confirmed as a real, separate bottom-nav surface in the Figma dev-ready mockups) are not explicitly tested anywhere in the plan set.** Gold/Silver order placement very likely already flows through Flow 1's shared `/order-entry` endpoint by construction (same widgets, same endpoint, no equity-only gate found in `checkMarketOpenFromFile`), but this is an untested assumption, not a confirmed pass — see Flow 1 TC19.
 
 This document itself is also proposal-stage: push to the repo and attach to the epic (ENG-846) rather than any single flow ticket, since it spans all ten.
+
+## 10. Sources used for this round's validation pass
+
+Product PRD: Confluence "After Market Order (AMO) — PRD" (page 39944193). Design: Figma "Dev Ready — App Revamp 2026", node 40746:4831 ("Amount-first: After Market Order flow" section, status `READY_FOR_DEV`), read via the Figma REST API. Both cross-checked against the real `main`/STG backend and `trackk_new` frontend code, not taken on faith from either document. The Figma mockups in particular resolved one apparent PRD-vs-plan conflict (Flow 6's fund-blocking design, §1 above) by showing the actual product-accepted compromise where the PRD's prose reads as a stronger requirement than what's buildable today.

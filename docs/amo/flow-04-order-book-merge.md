@@ -157,6 +157,12 @@ WHERE order_status = 'QUEUED' AND app_order_id IS NOT NULL;
 
 Expected: `0`, since nothing on `main` today sets `app_order_id` on a `QUEUED` row. If non-zero, the merge-exclusion assumption in §1/§6 needs to be revisited before relying on it.
 
+## 20. Cross-flow findings added per round-2 validation
+
+**Orders tab status badge — confirmed real, non-trivial frontend work (not a map edit).** §17's finding is corroborated directly: `order_status_classifier.dart` (4 static methods) and `orders_tab.dart:1130,1760` (`_statusBadgeInfo`) have no `QUEUED`/`SUBMITTING` branch anywhere; a queued order falls to the default "Active" badge today. `orders_tab.dart` does already special-case `'Partial filled'` (amber badge, `_isPartiallyFilledOrder`, `:1909`) as a working precedent for a distinct non-default badge — useful prior art for whoever builds the new `Scheduled` badge, but confirms this needs edits across the classifier, the badge-info function, and the controller's open/terminal bucketing, not a one-line addition. Per PRD §8/§5 ("distinct AMO status" in the Orders tab) and the Figma dev-ready mockups (which show exactly six labeled states — `Container :: Scheduled/Pending/Executed/Partially executed/Rejected/Cancelled`), this is real, PRD-required scope that should be explicitly estimated as its own frontend task, not folded silently into "wire the new API field."
+
+**Notifications (PRD §10) — real, confirmed gap, not owned by this flow but worth flagging here since this flow is the adjacent order-visibility surface.** `notifyFromApiResponse` (`src/utils/notification.utils.ts`) is a working, already-used notification pipeline, but the AMO `queueAsAmo` branch in `makeOrderEntry` (`orderController.ts:603-611`) returns before reaching it — queuing an AMO order fires no "AMO scheduled" notification today (tracked as a fix in Flow 1 §1). Separately, `postbackRepository.ts`'s `NOTIFY_STATUSES` mechanism already fires executed/partial/rejected/cancelled notifications for broker postbacks generically — Flow 2's release scheduler should confirm it inherits this for free once a `QUEUED` row reaches a terminal broker state (tracked in Flow 2). Neither gap is this flow's to fix; flagged here only so a reader of this merge-focused doc isn't left thinking notifications are solved elsewhere in the plan set when they are, in fact, two distinct still-open items.
+
 ## 19. Example request/response
 
 **Merged response, `AMO_BATCH_GAP` window, one locally-queued order present (proposed shape, not yet implemented):**
