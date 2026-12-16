@@ -55,15 +55,15 @@ curl -X POST https://api.trackk.in/api/v1/order/order-entry \
 
 **This same request produces one of three distinct outcomes depending on when it lands — they are not three versions of the same shape, keep them separate:**
 
-**(a) Regular market hours — completely unchanged, not part of this work:**
+**(a) Regular market hours — same `payload.result` shape as today; `requestUuid` and `message` are new additive siblings (every order gets a `requestUuid` at request time regardless of outcome, so it's sent here too, not just on the queued path):**
 ```json
-{ "payload": { "result": { "AppOrderID": "1100000012345678", "OrderStatus": "PLACED" }, "instrumentType": "NSECM" }, "code": "SUCCESS", "success": true }
+{ "payload": { "result": { "AppOrderID": "1100000012345678", "OrderStatus": "PLACED" }, "instrumentType": "NSECM", "requestUuid": "TKK-a1b2c3" }, "code": "SUCCESS", "success": true, "message": "Order placed." }
 ```
 HTTP `200`.
 
-**(b) Live AMO window, Symphony reachable (today 15:40 → next-day 08:58) — also unchanged. The broker is called inline, right now, same as always — `appOrderID` is still returned, nothing about this path is new:**
+**(b) Live AMO window, Symphony reachable (today 15:40 → next-day 08:58) — same addition. The broker is called inline, right now, same as always — `appOrderID` is still returned, `requestUuid` is additionally sent alongside it:**
 ```json
-{ "payload": { "result": { "AppOrderID": "1100000012345678", "OrderStatus": "PLACED" }, "instrumentType": "NSECM" }, "code": "SUCCESS", "success": true }
+{ "payload": { "result": { "AppOrderID": "1100000012345678", "OrderStatus": "PLACED" }, "instrumentType": "NSECM", "requestUuid": "TKK-a1b2c3" }, "code": "SUCCESS", "success": true, "message": "Order placed." }
 ```
 HTTP `200`. Same shape as (a) — the app does not need to branch on this case at all.
 
@@ -111,7 +111,8 @@ Both are **optional, additive, non-blocking** — the order queues regardless of
 |---|---|
 | Case (c) `payload.result` | **EXISTING shape, new values** — same `{AppOrderID, OrderStatus}` fields as (a)/(b), just `AppOrderID:null` and a new `OrderStatus` value. Deliberately kept so the app's existing parser doesn't need new branching. |
 | `code: "AMO_ORDER_QUEUED"` | **NEW** — shipped, Flow 1. |
-| `requestUuid`, `fundCheck`, `priceBandWarning` siblings on `payload` | **NEW, additive only** — shipped, Flow 1. Added next to `result`, not replacing it. |
+| `requestUuid` on `payload` | **NEW, additive only, present in all three cases (a)/(b)/(c)** — shipped, Flow 1. Every order gets a `requestUuid` at request time regardless of outcome, so it's sent even when `AppOrderID` is already present. |
+| `fundCheck`, `priceBandWarning` siblings on `payload` | **NEW, additive only, case (c) only** — added next to `result`, not replacing it. |
 | `fundCheck` object | **NEW** — proposed, Flow 6. Not built yet. |
 | `priceBandWarning` object | **NEW** — proposed, Flow 10 §1a. Not built yet. |
 | Everything else in the request body | **EXISTING** — unchanged, same contract as today's order-entry. |
@@ -200,18 +201,18 @@ Proposed, Flow 9. **Request is almost entirely existing** — only `isAMO` per l
 
 **A single basket-order-entry call is always homogeneous — fully live, or fully queued. There is no mixed per-leg response in one call** (Flow 9 §1a/§2: a queued response can't reuse the live shape since it never has broker results, so the two never mix).
 
-**(a) All legs live — today's existing response, unchanged, zero new fields:**
+**(a) All legs live — today's existing fields unchanged; `requestUuid` added per leg even though `appOrderID` is already present, same reasoning as the single-order case above:**
 ```json
 {
   "orders": [
-    { "error": false, "appOrderID": "1100000012345678", "exchangeSegment": "NSECM", "exchangeInstrumentID": 2885, "orderSide": "BUY", "message": "Order placed" },
-    { "error": false, "appOrderID": "1100000012345679", "exchangeSegment": "NSECM", "exchangeInstrumentID": 3456, "orderSide": "SELL", "message": "Order placed" }
+    { "error": false, "appOrderID": "1100000012345678", "requestUuid": "TKK-leg1", "exchangeSegment": "NSECM", "exchangeInstrumentID": 2885, "orderSide": "BUY", "message": "Order placed" },
+    { "error": false, "appOrderID": "1100000012345679", "requestUuid": "TKK-leg2", "exchangeSegment": "NSECM", "exchangeInstrumentID": 3456, "orderSide": "SELL", "message": "Order placed" }
   ],
   "successCount": 2,
   "failureCount": 0
 }
 ```
-This is the real shape today (`{orders, successCount, failureCount}`, per-item `{error, appOrderID, exchangeSegment, exchangeInstrumentID, orderSide, message}`) — not `success`/`orderCount` as an earlier draft of this doc incorrectly showed. Nothing here changes for this flow.
+This is the real shape today (`{orders, successCount, failureCount}`, per-item `{error, appOrderID, exchangeSegment, exchangeInstrumentID, orderSide, message}`) — not `success`/`orderCount` as an earlier draft of this doc incorrectly showed. `requestUuid` is the one new addition, sent on every leg regardless of outcome.
 
 **(b) All legs queued, only when every leg in the call is `isAMO:true` during `AMO_BATCH_GAP` — same top-level shape as (a), minimal addition, no new wrapper:**
 ```json
@@ -302,18 +303,19 @@ curl "https://api.trackk.in/api/v1/order/get-orderbook?clientID=TF30117" \
   -H "Authorization: Bearer <jwt>"
 ```
 
-Same fields, same shape as today — the only change is two new values a field can now hold, plus one new field:
+Same fields, same shape as today — the only change is two new values a field can now hold, plus one new field. `requestUuid` is sent on **every** row, Scheduled or not — not only when `appOrderID` is still null:
 
 ```diff
  { "orders": [
 -  { "appOrderID": "1100...", "order_status": "PLACED", "symbol": "VODAFONE IDEA", "qty": 50 }
-+  { "requestUuid": "TKK-a1b2c3", "appOrderID": null, "order_status": "QUEUED", "symbol": "VODAFONE IDEA", "qty": 50 }
++  { "appOrderID": "1100...", "requestUuid": "TKK-a1b2c3", "order_status": "PLACED", "symbol": "VODAFONE IDEA", "qty": 50 }
++  { "appOrderID": null, "requestUuid": "TKK-a1b2c3", "order_status": "QUEUED", "symbol": "VODAFONE IDEA", "qty": 50 }
  ] }
 ```
 
 | Field | Status |
 |---|---|
-| `requestUuid` on an order-book row | **NEW** — proposed, Flow 3/4. `appOrderID` already existed; `requestUuid` is net-new so a Scheduled order (no broker id yet) still has something to act on. This is the same `requestUuid` sent back on queue (step 1) and is what section 4's cancel/modify call takes as input — the app should hold onto it from the moment the order queues. |
+| `requestUuid` on an order-book row | **NEW** — proposed, Flow 3/4. `appOrderID` already existed; `requestUuid` is net-new, and sent on every row (not only Scheduled ones) so a Pending/Executed row can also be acted on by `requestUuid` — same `requestUuid` sent back on queue/placement (step 1), and what section 4's cancel/modify call takes as input. |
 | `appOrderID: null` | **NEW usage** — the field already existed, but a null value here (meaning "not yet at the broker") is new; today every row always had a real broker id. |
 | `order_status: "QUEUED"` / `"SUBMITTING"` | **NEW values** — proposed, Flow 2/4. `order_status` itself is an existing field; these two string values didn't exist before. |
 | Everything else (`symbol`, `qty`, etc.) | **EXISTING** — unchanged. |
@@ -360,6 +362,22 @@ curl -X DELETE "https://api.trackk.in/api/v1/order/cancel-order?appOrderID=11000
 ```json
 // 409 — NEW status value + NEW response, proposed Flow 2/3. Doesn't exist today at all.
 { "status": "ORDER_SUBMITTING", "message": "This order is being sent to the exchange right now and can no longer be cancelled." }
+```
+
+Same `requestUuid`/`appOrderID` choice applies to modify — a queued order must be modifiable by `requestUuid` too, since it has no `appOrderID` yet:
+
+```bash
+# NEW: modify a still-queued (Scheduled) order — requestUuid in the body instead of appOrderID
+curl -X PUT https://api.trackk.in/api/v1/order/modify-order \
+  -H "Authorization: Bearer <jwt>" -H "Content-Type: application/json" \
+  -d '{ "requestUuid": "TKK-a1b2c3", "limitPrice": 1420, "orderQuantity": 50 }'
+```
+
+```bash
+# EXISTING: modify a live (Pending) order — completely unchanged
+curl -X PUT https://api.trackk.in/api/v1/order/modify-order \
+  -H "Authorization: Bearer <jwt>" -H "Content-Type: application/json" \
+  -d '{ "appOrderID": "1100000012345678", "limitPrice": 1420, "orderQuantity": 50 }'
 ```
 
 | Field | Status |
