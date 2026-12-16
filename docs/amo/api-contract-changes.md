@@ -2,6 +2,8 @@
 
 Epic: **ENG-846**. One flow, start to finish, with the exact request/response body for every call. Status per call: **shipped** (Flow 1, live today) or **proposed** (Flows 2–10, not built yet — plan only).
 
+All real routes below were verified directly against `tk_frontend_trading_api` route files, not assumed.
+
 ```mermaid
 sequenceDiagram
     participant App
@@ -11,23 +13,22 @@ sequenceDiagram
 
     App->>API: POST /order-entry (isAMO:true, outside market hours)
     API-->>App: 202 AMO_ORDER_QUEUED (+fundCheck, +priceBandWarning)
-    App->>API: GET /v1/market/session
+    App->>API: GET /api/v1/market/session
     API-->>App: amo{} status block
-    App->>API: GET orders (order book)
+    App->>API: GET /get-orderbook
     API-->>App: order_status: QUEUED / SUBMITTING
-    App->>API: POST /cancel or /modify (requestUuid)
+    App->>API: DELETE /cancel-order or PUT /modify-order (requestUuid)
     API-->>App: 200 / 409 ORDER_SUBMITTING
     Note over Sched,Broker: AMO window opens next trading day
     Sched->>Broker: resubmit queued order
     Broker-->>Sched: filled / rejected
-    Sched-->>App: push/in-app notification (proposed, not wired yet)
 ```
 
 ---
 
 ## 1. Place an order outside market hours
 
-**`POST /api/v1/order/order-entry`** — shipped (Flow 1).
+**`POST /api/v1/order/order-entry`** — shipped (Flow 1). URL unchanged from today.
 
 ```bash
 curl -X POST https://api.trackk.in/api/v1/order/order-entry \
@@ -50,55 +51,140 @@ curl -X POST https://api.trackk.in/api/v1/order/order-entry \
 
 **Request body — every field already exists today** (`MakeOrderEntryRequest`). The only thing new is sending `isAMO: true` outside market hours instead of getting rejected — `isAMO` itself is an existing field too, previously only honored inside the broker's own live AMO window.
 
-Response — **202**, order queued, not yet at the exchange. Diff against **today's plain order-entry response** (what you get back for a normal, in-hours order):
+**This same request produces one of three distinct outcomes depending on when it lands — they are not three versions of the same shape, keep them separate:**
 
-```diff
- {
--  "status": "PLACED",
--  "appOrderID": "1100000012345678"
-+  "status": "AMO_ORDER_QUEUED",
-+  "requestUuid": "TKK-a1b2c3",
-+  "message": "Your after-market order has been queued and will be sent to the exchange when the broker resumes storing AMOs.",
-+
-+  "fundCheck": {
-+    "status": "LIKELY_INSUFFICIENT",
-+    "estimatedRequired": 70000,
-+    "otherQueuedRequired": 15000,
-+    "available": 60000,
-+    "shortfall": 25000,
-+    "message": "This order plus your other queued after-market orders may exceed your available balance by about ₹25,000. We'll still try to place it."
-+  },
-+
-+  "priceBandWarning": {
-+    "limitPrice": 1400,
-+    "bandHigh": 1250,
-+    "bandLow": 950,
-+    "message": "This limit price is far outside today's expected band."
-+  }
- }
+**(a) Regular market hours — completely unchanged, not part of this work:**
+```json
+{ "payload": { "result": { "AppOrderID": "1100000012345678", "OrderStatus": "PLACED" }, "instrumentType": "NSECM" }, "code": "SUCCESS", "success": true }
 ```
+HTTP `200`.
+
+**(b) Live AMO window, Symphony reachable (today 15:40 → next-day 08:58) — also unchanged. The broker is called inline, right now, same as always — `appOrderID` is still returned, nothing about this path is new:**
+```json
+{ "payload": { "result": { "AppOrderID": "1100000012345678", "OrderStatus": "PLACED" }, "instrumentType": "NSECM" }, "code": "SUCCESS", "success": true }
+```
+HTTP `200`. Same shape as (a) — the app does not need to branch on this case at all.
+
+**(c) `AMO_BATCH_GAP` (today 15:30–15:40) — the new, third case. No inline Symphony call happens at all; the order is queued for the scheduler to submit later, so there is no broker order id yet:**
+```json
+{
+  "payload": {
+    "requestUuid": "TKK-a1b2c3",
+    "fundCheck": {
+      "status": "LIKELY_INSUFFICIENT",
+      "estimatedRequired": 70000,
+      "otherQueuedRequired": 15000,
+      "available": 60000,
+      "shortfall": 25000,
+      "message": "This order plus your other queued after-market orders may exceed your available balance by about ₹25,000. We'll still try to place it."
+    },
+    "priceBandWarning": {
+      "limitPrice": 1400,
+      "bandHigh": 1250,
+      "bandLow": 950,
+      "message": "This limit price is far outside today's expected band."
+    }
+  },
+  "code": "AMO_ORDER_QUEUED",
+  "success": true,
+  "message": "Your after-market order has been queued and will be sent to the exchange when the broker resumes storing AMOs."
+}
+```
+HTTP `202`.
+
+**`fundCheck` and `priceBandWarning` do not follow the same presence rule — don't treat them as a pair:**
+
+| Field | When present |
+|---|---|
+| `fundCheck` | Present **every time** case (c) happens, *as long as the `ENABLE_AMO_FUND_CHECK` flag is on* — regardless of whether funds are actually sufficient. `status` is one of `"SUFFICIENT" \| "LIKELY_INSUFFICIENT" \| "UNKNOWN"`. Entirely absent (key missing, not `null`) only when that flag is off. |
+| `priceBandWarning` | Present **only when** the limit price is actually outside today's band by more than the tolerance. Within band → key absent. Not flag-gated the same way `fundCheck` is. |
+
+Both are **optional, additive, non-blocking** — the order queues regardless of either one's content.
 
 **What's actually new here, field by field:**
 
 | Field | Status |
 |---|---|
-| `status: "AMO_ORDER_QUEUED"` (new value on an existing field) | **NEW** — shipped, Flow 1 |
-| `requestUuid` | **NEW** — shipped, Flow 1. Replaces `appOrderID` for a queued order (no broker order id exists yet). |
+| Case (c) response shape as a whole | **NEW** — shipped, Flow 1. Cases (a)/(b) are byte-for-byte today's existing response. |
+| `code: "AMO_ORDER_QUEUED"` | **NEW** — shipped, Flow 1. |
+| `requestUuid` | **NEW** — shipped, Flow 1. Only appears in case (c); cases (a)/(b) keep returning `AppOrderID` exactly as today. |
 | `fundCheck` object | **NEW** — proposed, Flow 6. Not built yet. |
 | `priceBandWarning` object | **NEW** — proposed, Flow 10 §1a. Not built yet. |
 | Everything else in the request body | **EXISTING** — unchanged, same contract as today's order-entry. |
 
-- `fundCheck` and `priceBandWarning` are **both optional, additive, non-blocking** — absent when nothing looks off. Order always queues regardless of either.
-- Rejection instead of queueing (symbol banned/suspended/delisted) — **NEW response shape**, proposed, Flow 10:
+**Rejection instead of queueing** — symbol banned/suspended/delisted or any other order-level rejection. **NEW response shape**, proposed, Flow 10:
 
 ```json
-// 400 Bad Request — new status value + new "reason" object, both not built yet
-{ "status": "AMO_SYMBOL_INELIGIBLE", "reason": { "code": "SYMBOL_BANNED", "detail": "This stock is currently not tradable." } }
+// 400 Bad Request
+{ "payload": null, "code": "AMO_SYMBOL_INELIGIBLE", "success": false, "message": "This stock is currently not tradable." }
 ```
 
-### Basket orders — `POST /api/order/basket-order`
+**Full catalog of rejection codes/copy** — compiled from the backend's real error catalog (`tk_order_error_catalog`, read end-to-end this round) plus Figma's dev-ready mockups. These are today's **existing**, already-shipped rejection reasons shown at **read time** on a resolved order (not new codes this work introduces) — listed in full per feedback, since the doc previously only showed one example (`SYMBOL_BANNED`):
 
-Same idea, per-leg. Proposed, Flow 9. **Request is almost entirely existing** — only `isAMO` per leg is new (it already exists as a top-level field on single orders; new here is that it's honored on a basket leg at all):
+| Code | User-facing copy |
+|---|---|
+| `T2T_INTRADAY_BLOCKED` | Intraday isn't allowed in trade-for-trade stocks. Place a delivery order. |
+| `SCRIP_MIS_BLOCKED` | Intraday isn't allowed in this stock. |
+| `STOPLOSS_PREOPEN` | Stop-loss orders aren't allowed in the pre-open session. |
+| `MARKET_ORDER_NOT_TRADED` | Market orders aren't allowed as this stock hasn't traded today. Place a limit order. |
+| `MARKUP_PRICE` | Order cancelled as it could have traded beyond the allowed price band. |
+| `SELF_TRADE` | Order cancelled as it could have traded against your own order. |
+| `EOD_STATE` | The market is closed for this stock. Try in the next session. |
+| `POA_DISABLED` | Authorise these holdings for sale (POA/DDPI), then place the order again. |
+| `TXN_VALUE_LIMIT` | Order value is above the allowed limit. Reduce the quantity. |
+| `MARKETS_NOT_OPEN` | The market isn't open yet. Try again at market open. |
+| `SL_CALL_AUCTION` | Stop-loss orders aren't allowed in this auction session. |
+| `FREEZE_QTY` | Quantity is above the exchange freeze limit. Split it into smaller orders. |
+| `NO_MARKET_OPTIONS` | Market orders aren't allowed for options. Place a limit order. |
+| `TICK_SIZE` | Price must be a multiple of the tick size. |
+| `LIMIT_PRICE_ZERO` | Enter a valid limit price. |
+| `MARKET_ORDER_PERIOD` | Market orders aren't allowed right now. Place a limit order. |
+| `LPP_RANGE` | Your price is outside the allowed price protection range. Try a price closer to the market. |
+| `CNC_BUY_AFTER_SELL` | You've sold holdings, so delivery (CNC) buy orders are blocked for now. |
+| `NOT_IN_MIS_BASKET` | Intraday isn't available for this stock. You can still buy it for delivery. |
+| `MIS_SHORT_BLOCKED` | You can't sell shares you don't own for intraday in this stock. |
+| `MARKET_ORDER_OUT_OF_RANGE` | Market orders aren't allowed at this price level. Place a limit order. |
+| `MARKET_ORDER_RESTRICTED` | Market orders aren't allowed in this session. Place a limit order. |
+| `INSUFFICIENT_MARGIN` | Not enough funds for this order. Add funds or reduce the quantity. |
+| `T2T_SHORT_SELL` | This stock is trade-for-trade. You can only sell shares you already hold. |
+| `SECURITY_NOT_ALLOWED` | This stock isn't available for trading in this market. |
+| `PRICE_OUT_OF_RANGE` | Your price is outside the allowed range. Try a price closer to the market. |
+| `TRIGGER_OUT_OF_RANGE` | Trigger price is outside the allowed range. Adjust it and try again. |
+| `TRIGGER_INVALID` | Trigger price isn't valid. Adjust it and try again. |
+| `USER_CANCELLED` | Order cancelled. |
+| `CANCELLED_AT_CLOSE` | Cancelled at market close. |
+| `CANCELLED_UNMATCHED` | Cancelled because the order wasn't matched in the session. |
+| `IBC_BLOCKED` | Trading in this stock is restricted by the exchange because the company is under an insolvency process (IBC). |
+| `ASM_MIS_BLOCKED` | Intraday isn't allowed on this stock because it is under exchange surveillance (ASM). |
+| `ASM_CNC_BLOCKED` | This stock is under exchange surveillance (ASM), so delivery buying is restricted. |
+| `ESM_BLOCKED` | Trading in this stock is restricted because it is under exchange surveillance (ESM). |
+| `ASM_GSM_SELL_BLOCKED` | Shares of ASM/GSM stocks can only be sold once they are in your demat (after T+2). |
+| `INVALID_PAN` | Your PAN doesn't match exchange records. Contact support. |
+| `NO_HOLDING_TO_SELL` | You don't have enough shares to sell. |
+| `MAX_ORDER_VALUE` | Order value is above the single-order limit. Split it into smaller orders. |
+| `PENDING_ORDER_LIMIT` | Your open orders have reached the order value limit. Cancel some and try again. |
+| `LOT_SIZE` | Quantity must be in multiples of the lot size. |
+| `INSTRUMENT_STATE` | This stock can't be traded right now. |
+| `PREOPEN_NOT_ELIGIBLE` | This stock can't be traded in the pre-open session. |
+| `OPTION_STRIKE_RANGE` | This option strike is too far from the current price to trade. |
+| `ILLIQUID_CONTRACT` | This contract is too illiquid to trade. |
+| `CIRCUIT_LIMIT` | Price is outside the circuit limits for this stock. Try a price within the limit. |
+| `INVALID_ORDER_DATA` | Order details are invalid. Please check and try again. |
+| `NO_CHANGE_TO_MODIFY` | Nothing to change. Update the price, quantity or type to modify the order. |
+| `ORDER_NOT_OPEN` | This order is no longer open. |
+| `AMO_STOPPED` | After-market orders aren't being accepted for this exchange. |
+| `ACCOUNT_BLOCKED` | Only closing existing positions is allowed on your account. Contact support. |
+| `EXCHANGE_NOT_ENABLED` | Your account isn't enabled for this exchange. Contact support. |
+| `SCRIP_BLOCKED` | Trading in this stock isn't allowed right now. |
+| `SERVICE_UNAVAILABLE` | The exchange isn't accepting orders right now. Please try again shortly. |
+
+`AMO_SYMBOL_INELIGIBLE`/`AMO_STOPPED` are the two codes directly relevant to *pre-submission* AMO rejection (Flow 10); the rest of the table is the full existing rejection-reason catalog surfaced when a resolved order comes back `REJECTED` on a later read (step 3) — same catalog, same copy, no new codes added by this work beyond the AMO-specific two.
+
+### Basket orders
+
+Mounted at **both** `POST /api/v1/order/basket-order` (current/v1) and `POST /api/order/basket-order` (legacy mount, same handler — both real, both live). Use the `/api/v1` one as canonical going forward.
+
+Proposed, Flow 9. **Request is almost entirely existing** — only `isAMO` per leg is new (it already exists as a top-level field on single orders; new here is that it's honored on a basket leg at all):
 
 ```diff
  { "orders": [
@@ -108,64 +194,112 @@ Same idea, per-leg. Proposed, Flow 9. **Request is almost entirely existing** �
  ] }
 ```
 
-Response — **existing** aggregate `success`/`message`/`orderCount` shape today has **no per-leg breakdown at all**. Everything below is new:
+**A single basket-order-entry call is always homogeneous — fully live, or fully queued. There is no mixed per-leg response in one call** (Flow 9 §1a/§2: a queued response can't reuse the live shape since it never has broker results, so the two never mix).
 
-```diff
- {
--  "success": true,
--  "orderCount": 2,
--  "message": "Basket order placed"
-+  "status": "BASKET_AMO_QUEUED",
-+  "basketGroupId": "bg-9f21",
-+  "orders": [
-+    { "legId": 1, "isAMO": true, "requestUuid": "TKK-leg1", "status": "AMO_ORDER_QUEUED" },
-+    { "legId": 2, "isAMO": false, "appOrderID": "1100...", "status": "PLACED" }
-+  ]
- }
+**(a) All legs live — today's existing response, unchanged, zero new fields:**
+```json
+{
+  "orders": [
+    { "error": false, "appOrderID": "1100000012345678", "exchangeSegment": "NSECM", "exchangeInstrumentID": 2885, "orderSide": "BUY", "message": "Order placed" },
+    { "error": false, "appOrderID": "1100000012345679", "exchangeSegment": "NSECM", "exchangeInstrumentID": 3456, "orderSide": "SELL", "message": "Order placed" }
+  ],
+  "successCount": 2,
+  "failureCount": 0
+}
+```
+This is the real shape today (`{orders, successCount, failureCount}`, per-item `{error, appOrderID, exchangeSegment, exchangeInstrumentID, orderSide, message}`) — not `success`/`orderCount` as an earlier draft of this doc incorrectly showed. Nothing here changes for this flow.
+
+**(b) All legs queued — new, separate response shape, only when every leg in the call is `isAMO:true` during `AMO_BATCH_GAP`:**
+```json
+{
+  "code": "BASKET_AMO_QUEUED",
+  "success": true,
+  "payload": {
+    "basketGroupId": "bg-9f21",
+    "orders": [
+      { "requestUuid": "TKK-leg1", "exchangeSegment": "NSECM", "exchangeInstrumentID": 2885, "orderSide": "BUY", "orderQuantity": 10, "status": "QUEUED" },
+      { "requestUuid": "TKK-leg2", "exchangeSegment": "NSECM", "exchangeInstrumentID": 3456, "orderSide": "SELL", "orderQuantity": 5, "status": "QUEUED" }
+    ]
+  }
+}
 ```
 
 | Field | Status |
 |---|---|
 | `isAMO` per leg (request) | **NEW** — proposed, Flow 9. The field exists elsewhere; this flow is what makes it honored per-leg in a basket. |
-| `status: "BASKET_AMO_QUEUED"`, `basketGroupId`, `orders[]` per-leg array (response) | **NEW** — proposed, Flow 9. Full rewrite needed on the app's read side too — today's parser only reads `success`/`message`/`orderCount`. |
+| Response (a), `{orders, successCount, failureCount}` | **EXISTING** — unchanged, zero new fields; this is what the live response looks like today. |
+| Response (b), `{code:"BASKET_AMO_QUEUED", success, payload:{basketGroupId, orders[]}}` | **NEW** — proposed, Flow 9. Full new shape, only returned when the whole call queues. Requires new parsing on the app's read side — today's parser only reads `orders`/`successCount`/`failureCount`. |
 | `x-request-id` header | **EXISTING** — already wired (`orderIdempotencyGuard`), dedupes retries for 60s. Already sent by the app today — no change needed, just keep sending a fresh uuid per real attempt. |
 
 ---
 
 ## 2. Check market/AMO session status
 
-**`GET /v1/market/session`** — shipped (Flow 1).
+**`GET /api/v1/market/session`** — shipped (Flow 1). (Earlier draft of this doc was missing the `/api` prefix — fixed.)
+
+`exchange` and `segment` are **required** query params (`400` if missing or not one of the allowed values); `exchangeInstrumentID` is the only **optional** one.
 
 ```bash
-curl https://api.trackk.in/v1/market/session?exchange=NSE&segment=EQUITY&exchangeInstrumentID=2885
+# Full example — all 3 params
+curl "https://api.trackk.in/api/v1/market/session?exchange=NSE&segment=EQUITY&exchangeInstrumentID=2885" \
+  -H "Authorization: Bearer <jwt>"
 ```
 
-```diff
- {
-   "serverTime": "2026-12-15T15:35:00+05:30",
--  "session": "CLOSED"
-+  "session": "AMO_BATCH_GAP",
-+  "amo": {
-+    "enabled": true,
-+    "state": "AMO_BATCH_GAP",
-+    "batchGapWindow": { "startAt": "2026-12-15T15:30:00+05:30", "endAt": "2026-12-15T15:40:00+05:30" },
-+    "nextWindowOpensAt": "2026-12-15T15:40:00+05:30"
-+  }
- }
+```bash
+# exchangeInstrumentID omitted — the only param that can be: exchange/segment stay required
+curl "https://api.trackk.in/api/v1/market/session?exchange=NSE&segment=EQUITY" \
+  -H "Authorization: Bearer <jwt>"
+```
+
+Full real response shape (`MarketSessionResponse`, `marketSession.utils.ts`) — the earlier draft of this doc only showed `{serverTime, session, amo{}}`, which was missing most of the actual response. There is **no top-level `session` field** in the real shape; session-type concepts live nested under `today.status`/`today.currentSession`:
+
+```json
+{
+  "serverTime": "2026-12-15T15:35:00+05:30",
+  "timezone": "Asia/Kolkata",
+  "exchange": "NSE",
+  "segment": "EQUITY",
+  "today": {
+    "date": "2026-12-15",
+    "dayType": "TRADING",
+    "isTradingDay": true,
+    "status": "CLOSED",
+    "currentSession": null,
+    "sessions": ["PRE_OPEN", "NORMAL"]
+  },
+  "nextSession": { "name": "PRE_OPEN", "startsAt": "2026-12-16T09:00:00+05:30" },
+  "nextTradingDay": "2026-12-16",
+  "orderWindow": { "appliesToday": false },
+  "amo": {
+    "isAcceptingAmoNow": false,
+    "state": "AMO_BATCH_GAP",
+    "batchGapWindow": { "startAt": "2026-12-15T15:30:00+05:30", "endAt": "2026-12-15T15:40:00+05:30" },
+    "amoWindow": { "startAt": "2026-12-15T15:40:00+05:30", "endAt": "2026-12-16T08:58:00+05:30" },
+    "nextTransitionAt": "2026-12-15T15:40:00+05:30",
+    "cas": { "appliesToday": true, "sessionStart": "2026-12-15T15:30:00+05:30", "referencePriceEnd": "2026-12-15T15:31:00+05:30", "marketOrderCutoff": "2026-12-15T15:36:00+05:30", "limitOrderCutoff": "2026-12-15T15:37:50+05:30", "postCloseStart": "2026-12-15T15:50:00+05:30" },
+    "brokerMaintenance": { "note": "Symphony EOD must finish before serverRestartAt; BOD runs after it. API is unavailable for the whole span.", "serverRestartAt": "2026-12-16T07:00:00+05:30", "eodCompleteBy": "2026-12-16T07:00:00+05:30", "bodCompleteBy": null }
+  }
+}
 ```
 
 | Field | Status |
 |---|---|
-| `serverTime` | **EXISTING** — unchanged. |
-| `session` field itself | **EXISTING** — unchanged field name. Before this work it only ever said `"CLOSED"` through this entire stretch (15:30 → next day 09:00); now it can say `"AMO_BATCH_GAP"` / `"AMO"`. |
-| `amo{}` block | **NEW** — shipped, Flow 1. The whole object is new; nothing like it existed before. |
-| `AMO_PRE_OPEN_FREEZE`, `MARKET_DATA_UNAVAILABLE` (additional new `session` values) | **NEW** — proposed, Flow 5. Not built yet — app must add handling for these two values whenever they land. |
+| `serverTime`, `timezone`, `exchange`, `segment`, `today{}`, `nextSession`, `nextTradingDay`, `orderWindow` | **EXISTING** — unchanged, already returned today exactly like this. |
+| `amo{}` block | **NEW** — shipped, Flow 1. The whole object is new and purely additive; an old client that doesn't read it sees no difference. |
+| `amo.state` values `AMO_PRE_OPEN_FREEZE`, and `today.status`/`currentSession` gaining `MARKET_DATA_UNAVAILABLE` handling | **NEW** — proposed, Flow 5. Not built yet. |
 
 ---
 
 ## 3. View the order in the Orders tab
 
-Proposed, Flow 4. **Existing** order-book read, same fields, same shape — the only change is two new values a field can now hold:
+**`GET /api/v1/order/get-orderbook`** — existing endpoint, real route confirmed.
+
+```bash
+curl "https://api.trackk.in/api/v1/order/get-orderbook?clientID=TF30117" \
+  -H "Authorization: Bearer <jwt>"
+```
+
+Same fields, same shape as today — the only change is two new values a field can now hold, plus one new field:
 
 ```diff
  { "orders": [
@@ -176,7 +310,7 @@ Proposed, Flow 4. **Existing** order-book read, same fields, same shape — the 
 
 | Field | Status |
 |---|---|
-| `requestUuid` on an order-book row | **NEW** — proposed, Flow 3/4. `appOrderID` already existed; `requestUuid` is net-new so a Scheduled order (no broker id yet) still has something to act on. |
+| `requestUuid` on an order-book row | **NEW** — proposed, Flow 3/4. `appOrderID` already existed; `requestUuid` is net-new so a Scheduled order (no broker id yet) still has something to act on. This is the same `requestUuid` sent back on queue (step 1) and is what section 4's cancel/modify call takes as input — the app should hold onto it from the moment the order queues. |
 | `appOrderID: null` | **NEW usage** — the field already existed, but a null value here (meaning "not yet at the broker") is new; today every row always had a real broker id. |
 | `order_status: "QUEUED"` / `"SUBMITTING"` | **NEW values** — proposed, Flow 2/4. `order_status` itself is an existing field; these two string values didn't exist before. |
 | Everything else (`symbol`, `qty`, etc.) | **EXISTING** — unchanged. |
@@ -196,25 +330,27 @@ CANCELLED                  → "Cancelled"
 
 ## 4. Cancel / modify a scheduled order
 
-**`POST /cancel` / `POST /modify`** — proposed, Flow 3. **Today both endpoints require `appOrderID` — full stop, there is no alternative.** This flow adds `requestUuid` as a second option:
+Real routes, both existing endpoints getting a new identifier option — **not** `POST /cancel` with a JSON body as an earlier draft of this doc incorrectly showed:
 
-```diff
--{ "appOrderID": "1100000012345678" }   // only option today
-+{ "requestUuid": "TKK-a1b2c3" }        // NEW — for a Scheduled order, no appOrderID exists yet
-+{ "appOrderID": "1100000012345678" }   // unchanged — for a Pending (live) order
-```
+- **`DELETE /api/v1/order/cancel-order`** — takes **query params**, not a JSON body. `appOrderID`+`clientID` required today; `tradeType` optional.
+- **`PUT /api/v1/order/modify-order`** — JSON body, unchanged shape (`ModifyOrderSchema`).
 
-Exactly one of the two, never both.
+Proposed, Flow 3: add `requestUuid` as an alternative query param on cancel (and body field on modify), for a Scheduled order that has no `appOrderID` yet. Exactly one of `requestUuid` / `appOrderID` per call, never both.
 
 ```bash
 # NEW: cancel a still-queued (Scheduled) order — not possible at all today
-curl -X POST https://api.trackk.in/cancel \
-  -H "Authorization: Bearer <jwt>" -H "Content-Type: application/json" \
-  -d '{ "requestUuid": "TKK-a1b2c3" }'
+curl -X DELETE "https://api.trackk.in/api/v1/order/cancel-order?requestUuid=TKK-a1b2c3&clientID=TF30117" \
+  -H "Authorization: Bearer <jwt>"
+```
+
+```bash
+# EXISTING: cancel a live (Pending) order — completely unchanged
+curl -X DELETE "https://api.trackk.in/api/v1/order/cancel-order?appOrderID=1100000012345678&clientID=TF30117" \
+  -H "Authorization: Bearer <jwt>"
 ```
 
 ```json
-// 200 — cancelled before ever reaching the broker. "status"/response shape: EXISTING, unchanged.
+// 200 — cancelled before ever reaching the broker. Response shape: EXISTING, unchanged.
 { "status": "CANCELLED", "requestUuid": "TKK-a1b2c3" }
 ```
 
@@ -225,8 +361,8 @@ curl -X POST https://api.trackk.in/cancel \
 
 | Field | Status |
 |---|---|
-| `requestUuid` as a cancel/modify identifier | **NEW** — proposed, Flow 3. |
-| `appOrderID` as a cancel/modify identifier | **EXISTING** — completely unchanged for a live (Pending) order. |
+| `requestUuid` as a cancel (query param) / modify (body field) identifier | **NEW** — proposed, Flow 3. Only usable because the orderbook read (step 3) now returns it per row. |
+| `appOrderID`+`clientID` as cancel query params, `appOrderID` body field on modify | **EXISTING** — completely unchanged for a live (Pending) order. |
 | `409 ORDER_SUBMITTING` | **NEW** — proposed, Flow 2/3. New status code, doesn't exist today. |
 | "Partly bought: cancel remaining?" prompt | **EXISTING** — already how a `PARTIAL` broker order behaves; no change for this flow. |
 
@@ -244,13 +380,20 @@ QUEUED --(scheduler tick, AMO window open)--> SUBMITTING --> one of:
 ```
 
 - Retry pre-fill data source — **open question**, not yet confirmed buildable (Flow 2 §16 / Flow 3 §17).
-- Rejection reasons the app should render distinctly: symbol banned/suspended (Flow 10), insufficient funds at release (Flow 2/6, cross-referenced, classifier not finalized), price-band/circuit (existing).
+- Rejection reasons rendered here reuse the same catalog shown in full in step 1 (`tk_order_error_catalog`) — symbol banned/suspended (Flow 10), insufficient funds at release (Flow 2/6, cross-referenced, classifier not finalized), price-band/circuit (existing, `CIRCUIT_LIMIT`/`MARKUP_PRICE`/`PRICE_OUT_OF_RANGE`).
 
 ---
 
 ## 6. Wallet / Available Balance — proposed, Flow 6 (added round-2)
 
-Additive to the existing balance endpoint — surfaces funds reserved by all of this client's currently-Scheduled AMO orders (Figma "Held for an order" / "Available Balance" UI).
+**`GET /api/v1/user/getBalance`** — existing endpoint, real route confirmed. No curl was given for this in an earlier draft of this doc — added below.
+
+```bash
+curl https://api.trackk.in/api/v1/user/getBalance \
+  -H "Authorization: Bearer <jwt>"
+```
+
+Additive to the existing response — surfaces funds reserved by all of this client's currently-Scheduled AMO orders (Figma "Held for an order" / "Available Balance" UI):
 
 ```diff
 -{ "balance": 20000.0 }
@@ -267,16 +410,7 @@ Additive to the existing balance endpoint — surfaces funds reserved by all of 
 
 ---
 
-## 7. Notifications — **gap, not wired anywhere yet**
-
-| Event | Channel | Status |
-|---|---|---|
-| AMO scheduled (step 1 success) | In-app | **Not firing** — `queueAsAmo` returns before the existing notification call. Fix: Flow 1. |
-| AMO executed / partially executed / rejected / cancelled (step 5) | Push | **Not wired** — should reuse the existing `postbackRepository.ts` pipeline once Flow 2 ships. |
-
----
-
-## 8. Everything not in scope of any flow yet
+## 7. Everything not in scope of any flow yet
 
 - **GTT orders** — architecturally separate, no AMO interaction (Flow 8). GTT-Intraday block relies on a Symphony default today, not real validation — gap, not yet fixed.
 - **Gold & Silver order screens** — same `/order-entry` endpoint, untested assumption (Flows 1/9/10).
@@ -284,23 +418,27 @@ Additive to the existing balance endpoint — surfaces funds reserved by all of 
 
 ---
 
-## 9. Summary table — everything NEW vs. what's already there
+## 8. Summary table — everything NEW vs. what's already there
 
 | Field / status | Call | New or existing? | Flow | Built? |
 |---|---|---|---|---|
-| `202 AMO_ORDER_QUEUED` + `requestUuid` | order-entry | **NEW** values/field (endpoint itself existing) | 1 | shipped |
+| Case (c) `202 AMO_ORDER_QUEUED` + `requestUuid` | order-entry | **NEW** response shape, only for the `AMO_BATCH_GAP` case (endpoint itself existing) | 1 | shipped |
+| Cases (a)/(b) regular-hours and live-AMO-window responses | order-entry | **EXISTING** — zero change, `appOrderID` still returned | — | already live |
 | `amo{}` block | market/session | **NEW** object (endpoint itself existing) | 1 | shipped |
-| `fundCheck` | order-entry | **NEW** object | 6 | proposed |
+| `fundCheck` | order-entry | **NEW** object, present whenever its flag is on | 6 | proposed |
+| `priceBandWarning` | order-entry | **NEW** object, present only when price is out of band | 10 | proposed |
 | `availableBalance` / `heldForOrders` | wallet balance | **NEW** fields (`balance` field existing) | 6 | proposed |
-| `priceBandWarning` | order-entry | **NEW** object | 10 | proposed |
-| `AMO_SYMBOL_INELIGIBLE` | order-entry | **NEW** status value | 10 | proposed |
-| `isAMO` per leg, `basketGroupId`, `orders[]` breakdown | basket-order | **NEW** (per-leg use of an existing field + new response shape) | 9 | proposed |
-| `AMO_PRE_OPEN_FREEZE`, `MARKET_DATA_UNAVAILABLE` | market/session | **NEW** values on existing `session` field | 5 | proposed |
+| `AMO_SYMBOL_INELIGIBLE`, `AMO_STOPPED`, full rejection-copy catalog | order-entry / orderbook read | **EXISTING catalog**, 2 codes **NEW** for pre-submission AMO rejection | 10 | mixed |
+| Basket response (a) `{orders, successCount, failureCount}` | basket-order | **EXISTING** — zero change | — | already live |
+| Basket response (b) `{code:"BASKET_AMO_QUEUED", success, payload}` | basket-order | **NEW** — separate, homogeneous-only shape | 9 | proposed |
+| `isAMO` per leg (request) | basket-order | **NEW** per-leg use of an existing field | 9 | proposed |
+| `AMO_PRE_OPEN_FREEZE` state, `MARKET_DATA_UNAVAILABLE` handling | market/session | **NEW** values on existing `today`/`amo` fields | 5 | proposed |
 | `requestUuid` as cancel/modify identifier, `409 ORDER_SUBMITTING` | cancel/modify | **NEW** (`appOrderID` path stays existing/unchanged) | 3 | proposed |
 | `QUEUED`, `SUBMITTING` statuses + 6-state badge mapping | order book | **NEW** values on existing `order_status` field | 1, 2, 4 | proposed |
+| `requestUuid` on an order-book row | order book | **NEW** field | 3, 4 | proposed |
 | `clientID`, `exchangeSegment`, `orderType`, etc. (order-entry request body) | order-entry | **EXISTING** — zero change | 1 | already live |
 | `x-request-id` idempotency header | basket-order | **EXISTING** — zero change, already sent today | — | already live |
-| `appOrderID`-based cancel/modify (live/Pending orders) | cancel/modify | **EXISTING** — zero change | — | already live |
+| `appOrderID`+`clientID` query params on cancel, `appOrderID` body field on modify | cancel/modify | **EXISTING** — zero change | — | already live |
 | `balance` (plain) | wallet balance | **EXISTING** — zero change | — | already live |
 
-Sources: PRD (Confluence 39944193), Figma "Dev Ready — App Revamp 2026" (node 40746:4831), flow docs `flow-01`–`flow-10` in this directory. Push to repo + attach to epic ENG-846.
+Sources: PRD (Confluence 39944193), Figma "Dev Ready — App Revamp 2026" (node 40746:4831), flow docs `flow-01`–`flow-10` in this directory, `tk_order_error_catalog` migration, and direct reads of `orderRoutes.ts` / `routes/index.ts` / `routes/v1/index.ts` / `marketSessionRoutes.ts` / `userRoutes.ts` / `orderController.ts` / `marketSessionController.ts` / `marketSession.utils.ts` to confirm every URL and response shape above against real code. Push to repo + attach to epic ENG-846.
